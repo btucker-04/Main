@@ -410,6 +410,22 @@ If neither source works, nothing is removed. Exit `0` = no vulnerable build left
 | `-Remove` | switch | off | Remove the extension for every user and deprovision it instead of updating. Explorer and Photos stop showing `.webp` files; browsers are unaffected. Exit `3010` when only a SYSTEM-staged remnant is left for the restart to finish. |
 | `-DryRun` | switch | off | Inventory and report what would be done; change nothing. |
 
+## Update-RemoteDesktopClient.ps1
+Updates every copy of the Remote Desktop client for Windows (MSRDC) past 1.2.7279.0 (Nessus 350096, September 2026). Tenable reports each `msrdcw.exe` folder: per machine (`C:\Program Files\Remote Desktop`) and per user (`C:\Users\<user>\AppData\Local\Apps\Remote Desktop`). The 32-bit EC agent is relaunched into 64-bit PowerShell.
+
+The MSI is downloaded from Microsoft's permalink for the machine's architecture (`go.microsoft.com/fwlink/?linkid=2139369` x64, `2139456` x86, `2139370` ARM64; served 1.2.7430.0 on 2026-11-30). If the download fails, the script uses a staged `RemoteDesktop_*_<arch>.msi` beside the script (EC Dependency File) or in `C:\`. The MSI must be signed by Microsoft, be the `Remote Desktop` product and be at least the fixed version. The version is read from the MSI, so file names don't matter.
+
+- **Per-machine copy:** `msiexec /i … /qn ALLUSERS=1` as SYSTEM.
+- **Per-user copy:** SYSTEM cannot upgrade another user's per-user install. If the user is signed in, a one-time scheduled task runs `ALLUSERS=2 MSIINSTALLPERUSER=1` as them (waits up to 10 minutes). Active Setup is registered too, so a signed-out user, or one whose task failed, is updated at their next sign-in before the desktop starts.
+- **Client running:** a copy whose `msrdc.exe` / `msrdcw.exe` is running is left alone (closing it drops the user's remote sessions) unless `-ForceClose`. A per-user copy left this way is still updated at the next sign-in.
+
+The log also shows the `HKLM\Software\Microsoft\MSRDC\Policies\AutomaticUpdates` policy (0 = off), which explains a per-user copy that never updated itself. Exit `0` = every copy at the fix (or not installed), `3010` = fixed, reboot to finish, `2` = a copy still waits for its user to close the client or sign in (re-run to confirm), `1` = no usable installer or an install failed. EC success codes `0,3010`. Log: `C:\Logs\CompoSecure\RemoteDesktopClient_<timestamp>.log`.
+
+| Argument | Type | Default | Description |
+|----------|------|---------|-------------|
+| `-ForceClose` | switch | off | Close a running Remote Desktop client before updating. Drops every open remote session on that copy. |
+| `-DryRun` | switch | off | Inventory and report what would be done; change nothing. |
+
 ## Remove-3DViewer.ps1
 Removes the Microsoft 3D Viewer Store app.
 
