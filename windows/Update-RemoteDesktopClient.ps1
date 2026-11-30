@@ -196,7 +196,9 @@ function Get-RdUserFixScript {
         'if ($running.Count -gt 0) { exit 75 }'
         '$q = [char]34'
         '$log = $env:TEMP + ' + [char]39 + '\RemoteDesktop_PerUserUpdate.log' + [char]39
-        '$p = Start-Process -FilePath ($env:SystemRoot + ' + [char]39 + '\System32\msiexec.exe' + [char]39 + ') -ArgumentList (' + [char]39 + '/i ' + [char]39 + ' + $q + $msi + $q + ' + [char]39 + ' /qn /norestart ALLUSERS=2 MSIINSTALLPERUSER=1 /l*v ' + [char]39 + ' + $q + $log + $q) -Wait -PassThru'
+        '$p = Start-Process -FilePath ($env:SystemRoot + ' + [char]39 + '\System32\msiexec.exe' + [char]39 + ') -ArgumentList (' + [char]39 + '/i ' + [char]39 + ' + $q + $msi + $q + ' + [char]39 + ' /qn /norestart ALLUSERS=2 MSIINSTALLPERUSER=1 /l*v ' + [char]39 + ' + $q + $log + $q) -PassThru'
+        '$null = $p.Handle'
+        '$p.WaitForExit()'
         'exit $p.ExitCode'
     )
     return ($s -join [Environment]::NewLine)
@@ -401,7 +403,9 @@ function Invoke-Msi {
     param([string]$Arguments)
     $msiexec = $env:SystemRoot + '\System32\msiexec.exe'
     foreach ($attempt in 1..4) {
-        $p = Start-Process -FilePath $msiexec -ArgumentList $Arguments -Wait -PassThru -NoNewWindow
+        $p = Start-Process -FilePath $msiexec -ArgumentList $Arguments -PassThru -NoNewWindow
+        $null = $p.Handle
+        $p.WaitForExit()
         $code = $p.ExitCode
         if ($code -ne 1618) { return $code }
         Write-Log ('    1618 = installer busy. Waiting ' + (30 * $attempt) + 's, retry ' + $attempt + '/4...') -Level WARN
