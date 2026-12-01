@@ -426,6 +426,22 @@ The log also shows the `HKLM\Software\Microsoft\MSRDC\Policies\AutomaticUpdates`
 | `-ForceClose` | switch | off | Close a running Remote Desktop client before updating. Drops every open remote session on that copy. |
 | `-DryRun` | switch | off | Inventory and report what would be done; change nothing. |
 
+## Update-WebexApp.ps1
+Updates every copy of Cisco Webex App past 44.8 (Nessus 234620, CVE-2025-20236). Tenable reports each `Cisco Spark` folder: per user (`C:\Users\<user>\AppData\Local\Programs\Cisco Spark`, Cisco's default) and per machine (`C:\Program Files\Cisco Spark`). The version is read from `Webex.exe`. The 32-bit EC agent is relaunched into 64-bit PowerShell.
+
+The MSI comes from Cisco's admin permalink, `binaries.webex.com/WebexOfclDesktop-Win-64-Gold/Webex_en.msi` (or `WebexOfclDesktop-Win-Arm-64-Gold`), which served 46.11.0.36194 on 2026-12-01. If the download fails, the script uses a staged `Webex*.msi` beside the script (EC Dependency File) or in `C:\`. The MSI must be signed by Cisco, be the `Webex` product for the host's architecture and be at least 44.8. Don't stage the older `WebexTeamsDesktop-Windows-Gold/Webex.msi`: it is frozen at 44.7.0.30285, the vulnerable build. 32-bit Windows has no fixed build (exit `2`).
+
+- **Per-machine copy:** `msiexec /i … /qn ALLUSERS=1 ACCEPT_EULA=TRUE` as SYSTEM.
+- **Per-user copy:** SYSTEM cannot upgrade another user's per-user install. If the user is signed in, a one-time scheduled task runs as them (waits up to 15 minutes). Active Setup is registered too, so a signed-out user, or one whose task failed, is handled at their next sign-in before Webex autostarts. The user step upgrades the copy (`ALLUSERS=2 MSIINSTALLPERUSER=1`). If a per-machine copy exists, it uninstalls the per-user copy instead, because Cisco's MSI refuses a per-user install once `HKLM\Software\Cisco Spark Native\OriginalInstallPath` is set.
+- **Webex running:** Cisco's MSI always runs `taskkill /F /IM CiscoCollabHost.exe /IM Webex.exe /T`, which ends a meeting in progress. A per-machine install is deferred while anyone's Webex runs, and a per-user step while that user's Webex runs, unless `-ForceClose`. A per-user copy deferred this way is still handled at the next sign-in.
+
+The log also shows `HKLM\Software\Cisco Spark Native\AutoUpgradeEnabled` (0 = Webex self-update off). Exit `0` = every copy at the fix (or not installed), `3010` = fixed, reboot to finish, `2` = a copy still waits for its user to close Webex or sign in (re-run to confirm), or 32-bit Windows, `1` = no usable installer or an install failed. EC success codes `0,3010`. Log: `C:\Logs\CompoSecure\WebexApp_<timestamp>.log`; the per-user msiexec log is `%TEMP%\Webex_PerUserUpdate.log` in that user's profile.
+
+| Argument | Type | Default | Description |
+|----------|------|---------|-------------|
+| `-ForceClose` | switch | off | Close a running Webex App before updating. Ends any meeting or call in progress. |
+| `-DryRun` | switch | off | Inventory and report what would be done; change nothing. |
+
 ## Remove-3DViewer.ps1
 Removes the Microsoft 3D Viewer Store app.
 
