@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-# remediate-ruby-gem.sh  (v4.1)
+# remediate-ruby-gem.sh  (v4.2)
 # Generic remediation for a vulnerable Ruby gem on macOS.
 # Platform : macOS (bash 3.2 compatible) | Deploy: Mosyle (runs as root)
 #
@@ -127,6 +127,12 @@
 #     running" although fastlane 2.242.0 already vendored rexml 3.4.4. Only a
 #     formula with an outdated vendored copy, and that brew reports
 #     outdated, is upgraded; brew lock errors are retried with a wait.
+#
+# v4.2 (CSPRMB-14-A, 2026-12-02 run): /usr/bin/gem printed the Zscaler
+#   "You must add ... to your local trusted store" errors and then
+#   "Successfully installed rexml-3.4.4", but step 2c still logged "TLS
+#   inspection rejected the fetch". The hint now only appears when the install
+#   did not succeed; otherwise the errors are logged as harmless.
 #
 # PER-BRANCH THRESHOLDS: gems are commonly fixed independently per minor line.
 # A flat "greater than X" test is wrong and has caused a real bug here -- a
@@ -514,6 +520,20 @@ build_ca_bundle() {
     grep -q 'BEGIN CERTIFICATE' "$1"
 }
 
+# What `gem install` output ($1) says about TLS inspection: "blocked" when a
+# certificate error stopped it, "recovered" when certificate errors were
+# printed but the gem still installed, nothing when there were none.
+gem_tls_outcome() {
+    case "$1" in
+        *"trusted store"*|*"certificate verify failed"*) ;;
+        *) return 0 ;;
+    esac
+    case "$1" in
+        *"Successfully installed"*) echo recovered ;;
+        *) echo blocked ;;
+    esac
+}
+
 # Unit tests source this file for required_for / version_ge; stop before the run.
 if [ "${RUBY_GEM_SELFTEST:-0}" = "1" ]; then
     return 0 2>/dev/null || exit 0
@@ -799,10 +819,12 @@ if [ "$SYSTEM_VULN" -eq 1 ]; then
                 OUT=$(HOME=/var/root "$SYS_GEM_BIN" install "$GEM" --no-document --install-dir "$SYS_DIR" -v "$req" 2>&1)
             fi
             log "  $OUT"
-            case "$OUT" in
-                *"trusted store"*|*"certificate verify failed"*)
+            case "$(gem_tls_outcome "$OUT")" in
+                blocked)
                     log "  TLS inspection rejected the fetch$( [ -n "$CA_BUNDLE" ] && echo " even with the keychain CA bundle" ). Check that"
                     log "  the Zscaler root is in /Library/Keychains/System.keychain." ;;
+                recovered)
+                    log "  The certificate errors above did not stop the install." ;;
             esac
         done
         IFS=$OLDIFS
