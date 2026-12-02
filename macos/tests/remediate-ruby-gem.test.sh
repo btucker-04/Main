@@ -38,6 +38,18 @@ LOG_DIR=$(mktemp -d); export LOG_DIR
 
 # ARMB-02 (2026-11-05): plugin 210049 was rexml, the stock paste ran net-imap only.
 check 'default run covers rexml, net-imap per branch, webrick' "$GEMS" 'rexml net-imap=branch webrick'
+
+# CSPRMB-14-A (2026-12-02): /usr/bin/gem printed the Zscaler errors, then installed.
+zs='ERROR:  SSL verification error at depth 2: unable to get local issuer certificate (20)
+ERROR:  You must add /C=US/ST=California/L=San Jose/O=Zscaler Inc./OU=Zscaler Inc./CN=Zscaler Root CA/emailAddress=support@zscaler.com to your local trusted store'
+check 'errors then installed is not a TLS block' "$(gem_tls_outcome "$zs
+$zs
+Successfully installed rexml-3.4.4
+1 gem installed")" 'recovered'
+check 'errors with no install is a TLS block' "$(gem_tls_outcome "$zs
+ERROR:  Could not find a valid gem 'rexml' (>= 0), here is why:")" 'blocked'
+check 'clean install has no TLS note' "$(gem_tls_outcome 'Successfully installed webrick-1.9.2
+1 gem installed')" ''
 GEM=net-imap
 apply_thresholds '0.4:0.4.24;0.5:0.5.15;0.6:0.6.4.1'
 check '0.6.4 floor is 0.6.4.1' "$(required_for 0.6.4)" '0.6.4.1'
