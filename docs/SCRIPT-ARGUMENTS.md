@@ -606,9 +606,12 @@ Generic vulnerable-gem remediator. A stock Mosyle paste needs **no edits**: it r
 | `$1` | `GEM` | — | Single gem; overrides `GEMS`. |
 | `$2` | `THRESHOLDS` | `latest` | `latest`, `branch`, a single minimum (`3.4.2`), or per-branch `prefix:minimum` pairs (`0.4:0.4.24;0.5:0.5.15;0.6:0.6.4.1`). An explicit floor is strict: copies below it that the script cannot change (default gems, current portable-ruby, current formula keg) exit 2. With `latest`/`branch` they are listed `OUTDATED` and do not fail the run. |
 | `$3` | `PLUGIN` | — | Plugin ID, for the log only. |
-| — | `SYSTEM_RUBY` | `CFG_SYSTEM_RUBY="1"` | When macOS system Ruby has an outdated **non-default** spec in `/Library/Ruby/Gems/<abi>`, install the patched release there with `/usr/bin/gem` (as root, where `sudo gem install` writes), so the old copy can be removed. `0` = report only (exit 2). Default gems are never deleted. |
+| — | `SYSTEM_RUBY` | `CFG_SYSTEM_RUBY="1"` | When macOS system Ruby has an outdated **non-default** spec in `/Library/Ruby/Gems/<abi>`, install the patched release there with `/usr/bin/gem install --install-dir /Library/Ruby/Gems/<abi>` as root, so the old copy can be removed. Without `--install-dir`, recent macOS points root's gem at the SIP-protected `Ruby.framework` gem dir (`Gem::FilePermissionError`, CSPRMB-14-A). `0` = report only (exit 2). Default gems are never deleted. |
 | — | `NO_INSTALL` | `CFG_NO_INSTALL="0"` | Set `1` to clean up only; never install a patched gem. |
 | — | `DRY_RUN` | `CFG_DRY_RUN="0"` | Set `1` to report only, delete nothing. |
+| — | `PURGE_SPEC_CACHE` | `CFG_PURGE_SPEC_CACHE="1"` | RubyGems' remote spec cache (`~/.gem/specs/<source>/quick/Marshal.4.8/*.gemspec`) is never counted as an installed copy. With `1`, its entries below the floor are deleted (`gem` refetches them on demand); `0` leaves them. |
+
+Every `gem` call and the rubygems.org version lookup get a CA bundle exported from `/Library/Keychains/System.keychain` and `SystemRootCertificates.keychain` (`SSL_CERT_FILE` / `--cacert`), because Ruby's OpenSSL ignores the keychain and Zscaler re-signs rubygems.org. `brew upgrade` runs only for a formula that vendors an outdated copy and that `brew outdated` reports as outdated. Brew lock errors ("Another `brew update` process is already running") are retried 4 times with a growing wait (30 s, 60 s, 90 s).
 
 Examples (terminal): `./remediate-ruby-gem.sh` (all defaults) · `./remediate-ruby-gem.sh rexml` (latest) · `./remediate-ruby-gem.sh net-imap "0.4:0.4.24;0.5:0.5.15;0.6:0.6.4.1" 321503` (fixed floors)
 
