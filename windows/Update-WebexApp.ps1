@@ -12,9 +12,13 @@
       cslt-217  C:\Users\grobinson\AppData\Local\Programs\Cisco Spark\  44.7.0.30285
       Fixed version : 44.8
 
-      1. Inventory Webex.exe (CiscoCollabHost.exe if missing) in both Program
-         Files folders and every profile's AppData\Local\Programs\Cisco Spark,
-         plus the AutoUpgradeEnabled setting.
+      1. Inventory both Program Files folders, every profile's
+         AppData\Local\Programs\Cisco Spark and every folder a Webex
+         registration names, plus the AutoUpgradeEnabled setting. A copy's
+         version is its Windows Installer registration (DisplayVersion under
+         HKLM Installer\UserData\<SID>, the value Tenable reports), else
+         spark-windows-app.dll, else Webex.exe. Never CiscoCollabHost.exe: it
+         is a launcher stub, 1.0.0.2 in 44.7 (CSLT-217, 2026-12-01).
       2. Get the newest MSI: Cisco's admin permalink for this architecture
          (binaries.webex.com/WebexOfclDesktop-Win-64-Gold/Webex_en.msi, or
          WebexOfclDesktop-Win-Arm-64-Gold), or a staged Webex*.msi beside this
@@ -23,7 +27,10 @@
          version; the version is read from the MSI. Do not stage the old
          WebexTeamsDesktop-Windows-Gold/Webex.msi: it is frozen at
          44.7.0.30285, the vulnerable build. There is no 32-bit fixed build.
-         The MSI is kept in C:\ProgramData\CompoSecure\Webex so users can read it.
+         The MSI is kept as C:\ProgramData\CompoSecure\Webex\Webex_<arch>.msi
+         so users can read it, and reused while a HEAD request shows the
+         permalink still serves the same file (the download took 9.5 min on
+         CSLT-217).
       3. Update each old copy, per-machine copies first:
            per machine : msiexec /i ALLUSERS=1 as SYSTEM.
            per user    : SYSTEM cannot upgrade another user's per-user MSI. If
@@ -41,7 +48,7 @@
          as SYSTEM kills every user's Webex, so it is deferred while any Webex
          runs; a per-user step is deferred while that user's Webex runs.
          -ForceClose overrides both.
-      4. Verify by the Webex.exe file version of every copy.
+      4. Verify every copy the same way as step 1.
 
 .PARAMETER ForceClose
     Close a running Webex App (Webex.exe / CiscoCollabHost.exe) before
@@ -202,12 +209,13 @@ function Get-WbUserFixScript {
         '$msi = ' + $sq + $Msi + $sq
         '$target = [version]' + $sq + $Target + $sq
         '$dir = $env:LOCALAPPDATA + ' + $sq + '\Programs\Cisco Spark' + $sq
-        '$exe = $dir + ' + $sq + '\Webex.exe' + $sq
-        'if (-not (Test-Path -LiteralPath $exe)) { $exe = $dir + ' + $sq + '\CiscoCollabHost.exe' + $sq + ' }'
-        'if (-not (Test-Path -LiteralPath $exe)) { exit 0 }'
-        '$vi = (Get-Item -LiteralPath $exe).VersionInfo'
-        '$v = [version](' + $sq + $sq + ' + $vi.FileMajorPart + ' + $sq + '.' + $sq + ' + $vi.FileMinorPart + ' + $sq + '.' + $sq + ' + $vi.FileBuildPart + ' + $sq + '.' + $sq + ' + $vi.FilePrivatePart)'
-        'if ($v -ge $target) { exit 0 }'
+        '$reg = @(Get-ChildItem -Path ' + $sq + 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' + $sq + ' -ErrorAction SilentlyContinue | ForEach-Object { Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue } | Where-Object { $_ -and $_.DisplayName -eq ' + $sq + 'Webex' + $sq + ' -and $_.PSChildName -match ' + $sq + '^\{[0-9A-Fa-f-]{36}\}$' + $sq + ' })'
+        '$dll = $dir + ' + $sq + '\spark-windows-app.dll' + $sq
+        'if ($reg.Count -eq 0 -and -not (Test-Path -LiteralPath $dll)) { exit 0 }'
+        '$v = $null'
+        'if ($reg.Count -gt 0) { try { $v = [version](' + $sq + $sq + ' + $reg[0].DisplayVersion) } catch { } }'
+        'if (-not $v -and (Test-Path -LiteralPath $dll)) { $vi = (Get-Item -LiteralPath $dll).VersionInfo; $v = [version](' + $sq + $sq + ' + $vi.FileMajorPart + ' + $sq + '.' + $sq + ' + $vi.FileMinorPart + ' + $sq + '.' + $sq + ' + $vi.FileBuildPart + ' + $sq + '.' + $sq + ' + $vi.FilePrivatePart) }'
+        'if ($v -and $v -ge $target) { exit 0 }'
         '$session = (Get-Process -Id $PID).SessionId'
         '$running = @(Get-Process -Name Webex, CiscoCollabHost -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session })'
         'if ($running.Count -gt 0) { exit 75 }'
@@ -215,9 +223,8 @@ function Get-WbUserFixScript {
         '$log = $env:TEMP + ' + $sq + '\Webex_PerUserUpdate.log' + $sq
         '$machine = (Get-ItemProperty -Path ' + $sq + 'HKLM:\SOFTWARE\Cisco Spark Native' + $sq + ' -Name OriginalInstallPath -ErrorAction SilentlyContinue).OriginalInstallPath'
         'if ($machine) {'
-        '    $pc = @(Get-ChildItem -Path ' + $sq + 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' + $sq + ' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match ' + $sq + '^\{[0-9A-Fa-f-]{36}\}$' + $sq + ' -and (Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue).DisplayName -eq ' + $sq + 'Webex' + $sq + ' } | ForEach-Object { $_.PSChildName })'
-        '    if ($pc.Count -eq 0) { exit 76 }'
-        '    $arguments = ' + $sq + '/x ' + $sq + ' + $pc[0] + ' + $sq + ' /qn /norestart /l*v ' + $sq + ' + $q + $log + $q'
+        '    if ($reg.Count -eq 0) { exit 76 }'
+        '    $arguments = ' + $sq + '/x ' + $sq + ' + $reg[0].PSChildName + ' + $sq + ' /qn /norestart /l*v ' + $sq + ' + $q + $log + $q'
         '} else {'
         '    if (-not (Test-Path -LiteralPath $msi)) { exit 0 }'
         '    $arguments = ' + $sq + '/i ' + $sq + ' + $q + $msi + $q + ' + $sq + ' /qn /norestart ALLUSERS=2 MSIINSTALLPERUSER=1 ACCEPT_EULA=TRUE /l*v ' + $sq + ' + $q + $log + $q'
@@ -228,6 +235,71 @@ function Get-WbUserFixScript {
         'exit $p.ExitCode'
     )
     return ($s -join [Environment]::NewLine)
+}
+
+function Select-WbRegistration {
+    # The Windows Installer registration Tenable reports for a folder: the
+    # Cisco Webex product whose InstallLocation is $Dir. Entries: Sid,
+    # DisplayName, DisplayVersion, Publisher, InstallLocation.
+    param($Entries, [string]$Dir)
+    $want = $Dir.TrimEnd('\')
+    $m = @($Entries | Where-Object { $_ -and $_.DisplayName -eq 'Webex' -and ('' + $_.Publisher) -match '^Cisco' -and ('' + $_.InstallLocation).TrimEnd('\') -ieq $want })
+    if ($m.Count -eq 0) { return $null }
+    return @($m | Sort-Object -Property @{ Expression = { ConvertTo-WbVersion -Text $_.DisplayVersion } } -Descending)[0]
+}
+
+function Resolve-WbVersion {
+    # Registration first: Tenable reports DisplayVersion. Then the app DLL,
+    # then Webex.exe (46.x only). CiscoCollabHost.exe is a launcher stub
+    # (1.0.0.2 in 44.7) and never counts.
+    param([string]$Registered, [string]$AppDll, [string]$WebexExe)
+    $sources = @(
+        [pscustomobject]@{ Name = 'registration'; Text = $Registered },
+        [pscustomobject]@{ Name = 'spark-windows-app.dll'; Text = $AppDll },
+        [pscustomobject]@{ Name = 'Webex.exe'; Text = $WebexExe }
+    )
+    foreach ($s in $sources) {
+        $v = ConvertTo-WbVersion -Text $s.Text
+        if ($v) { return [pscustomobject]@{ Version = $v; Source = $s.Name } }
+    }
+    return [pscustomobject]@{ Version = $null; Source = 'none' }
+}
+
+function Get-WbItemVersion {
+    # $ReadFileVersion: path -> file version text, '' when the file is missing.
+    param([string]$Dir, $Registrations, [scriptblock]$ReadFileVersion)
+    $reg = Select-WbRegistration -Entries $Registrations -Dir $Dir
+    $dll = '' + (& $ReadFileVersion ($Dir + '\spark-windows-app.dll'))
+    $exe = '' + (& $ReadFileVersion ($Dir + '\Webex.exe'))
+    $v = Resolve-WbVersion -Registered $(if ($reg) { $reg.DisplayVersion } else { '' }) -AppDll $dll -WebexExe $exe
+    return [pscustomobject]@{ Version = $v.Version; Source = $v.Source; FileVersion = $dll }
+}
+
+function Get-WbRegistrationScope {
+    # Installer\UserData\S-1-5-18 holds per-machine products.
+    param([string]$Sid)
+    if ($Sid -eq 'S-1-5-18') { return 'Machine' }
+    return 'User'
+}
+
+function Get-WbRemoteTag {
+    # '' when the HEAD request gave nothing to compare.
+    param([string]$Url, [string]$Length, [string]$LastModified)
+    if (-not $Length -and -not $LastModified) { return '' }
+    return ($Url + '|' + $Length + '|' + $LastModified)
+}
+
+function Get-WbCacheDecision {
+    # Reuse the cached MSI unless the permalink now serves a different file.
+    # A cache with no tag (left by v1 of this script) is vouched for by its
+    # size. A failed HEAD keeps a valid cache rather than spending ~10 min on
+    # a download that would likely fail too.
+    param([bool]$CacheValid, [string]$CachedTag, [string]$RemoteTag, [long]$CachedLength, [string]$RemoteLength)
+    if (-not $CacheValid) { return 'Download' }
+    if (-not $RemoteTag) { return 'UseCache' }
+    if ($RemoteTag -eq $CachedTag) { return 'UseCache' }
+    if (-not $CachedTag -and $RemoteLength -and ('' + $CachedLength) -eq $RemoteLength) { return 'UseCache' }
+    return 'Download'
 }
 
 function Get-EncodedCommandLine {
@@ -281,19 +353,33 @@ function Write-Log {
     Add-Content -Path $LogFile -Value $line -ErrorAction SilentlyContinue
 }
 
-function Get-FileVersion {
+function Get-FileVersionText {
     param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
     $vi = (Get-Item -LiteralPath $Path).VersionInfo
-    return (ConvertTo-WbVersion -Text ('' + $vi.FileMajorPart + '.' + $vi.FileMinorPart + '.' + $vi.FileBuildPart + '.' + $vi.FilePrivatePart))
+    return ('' + $vi.FileMajorPart + '.' + $vi.FileMinorPart + '.' + $vi.FileBuildPart + '.' + $vi.FilePrivatePart)
 }
 
-function Get-WbExe {
-    param([string]$Dir)
-    foreach ($n in @('Webex.exe', 'CiscoCollabHost.exe')) {
-        $p = $Dir + '\' + $n
-        if (Test-Path -LiteralPath $p) { return $p }
+function Get-WbRegistrations {
+    # Windows Installer keeps every user's product registration under HKLM,
+    # so signed-out users need no hive load. Same DisplayVersion and
+    # InstallLocation as the Add/Remove Programs entry Tenable reads.
+    $out = @()
+    $base = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData'
+    foreach ($u in @(Get-ChildItem -LiteralPath $base -ErrorAction SilentlyContinue)) {
+        foreach ($prod in @(Get-ChildItem -LiteralPath ($u.PSPath + '\Products') -ErrorAction SilentlyContinue)) {
+            $ip = Get-ItemProperty -LiteralPath ($prod.PSPath + '\InstallProperties') -ErrorAction SilentlyContinue
+            if (-not $ip -or $ip.DisplayName -ne 'Webex') { continue }
+            $out += [pscustomobject]@{
+                Sid             = $u.PSChildName
+                DisplayName     = $ip.DisplayName
+                DisplayVersion  = ('' + $ip.DisplayVersion)
+                Publisher       = ('' + $ip.Publisher)
+                InstallLocation = ('' + $ip.InstallLocation)
+            }
+        }
     }
-    return $null
+    return $out
 }
 
 function Get-UserProfiles {
@@ -311,38 +397,43 @@ function Get-UserProfiles {
 }
 
 function Get-WbInstalls {
-    param($Profiles)
-    $items = @()
-    $machineDirs = @($env:ProgramFiles + '\Cisco Spark')
-    if (${env:ProgramFiles(x86)}) { $machineDirs += (${env:ProgramFiles(x86)} + '\Cisco Spark') }
+    param($Profiles, $Registrations)
+    $dirs = @()
+    $dirs += [pscustomobject]@{ Scope = 'Machine'; Dir = ($env:ProgramFiles + '\Cisco Spark'); User = $null }
+    if (${env:ProgramFiles(x86)}) { $dirs += [pscustomobject]@{ Scope = 'Machine'; Dir = (${env:ProgramFiles(x86)} + '\Cisco Spark'); User = $null } }
     $orig = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Cisco Spark Native' -Name OriginalInstallPath -ErrorAction SilentlyContinue).OriginalInstallPath
-    if ($orig) { $machineDirs += ('' + $orig).TrimEnd('\') }
-    $seen = @{}
-    foreach ($d in $machineDirs) {
-        if ($seen.ContainsKey($d.ToLowerInvariant())) { continue }
-        $seen[$d.ToLowerInvariant()] = $true
-        $exe = Get-WbExe -Dir $d
-        if ($exe) {
-            $items += [pscustomobject]@{ Scope = 'Machine'; Dir = $d; Version = (Get-FileVersion -Path $exe); User = $null; Action = ''; Result = '' }
-        }
-    }
+    if ($orig) { $dirs += [pscustomobject]@{ Scope = 'Machine'; Dir = ('' + $orig).TrimEnd('\'); User = $null } }
     foreach ($p in @($Profiles)) {
-        $d = $p.ProfilePath + '\AppData\Local\Programs\Cisco Spark'
-        $exe = Get-WbExe -Dir $d
-        if ($exe) {
-            $items += [pscustomobject]@{ Scope = 'User'; Dir = $d; Version = (Get-FileVersion -Path $exe); User = $p; Action = ''; Result = '' }
-        }
+        $dirs += [pscustomobject]@{ Scope = 'User'; Dir = ($p.ProfilePath + '\AppData\Local\Programs\Cisco Spark'); User = $p }
+    }
+    foreach ($r in @($Registrations)) {
+        if (-not $r.InstallLocation) { continue }
+        $scope = Get-WbRegistrationScope -Sid $r.Sid
+        $user = $(if ($scope -eq 'User') { @($Profiles | Where-Object { $_.Sid -eq $r.Sid })[0] } else { $null })
+        $dirs += [pscustomobject]@{ Scope = $scope; Dir = $r.InstallLocation.TrimEnd('\'); User = $user }
+    }
+    $items = @()
+    $seen = @{}
+    foreach ($d in $dirs) {
+        $key = $d.Dir.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $files = @('spark-windows-app.dll', 'Webex.exe', 'CiscoCollabHost.exe') | Where-Object { Test-Path -LiteralPath ($d.Dir + '\' + $_) }
+        if (@($files).Count -eq 0) { continue }
+        $v = Get-WbItemVersion -Dir $d.Dir -Registrations $Registrations -ReadFileVersion { param($Path) Get-FileVersionText -Path $Path }
+        $items += [pscustomobject]@{ Scope = $d.Scope; Dir = $d.Dir; Version = $v.Version; Source = $v.Source; FileVersion = $v.FileVersion; User = $d.User; Action = ''; Result = '' }
     }
     return $items
 }
 
 function Write-WbInstalls {
     param($Items)
-    if (@($Items).Count -eq 0) { Write-Log '  No Webex App (Webex.exe / CiscoCollabHost.exe) found.'; return }
+    if (@($Items).Count -eq 0) { Write-Log '  No Webex App found (no registration, spark-windows-app.dll or Webex.exe).'; return }
     foreach ($i in $Items) {
         $who = $(if ($i.User) { '  [' + $i.User.Name + ']' } else { '' })
         $state = $(if ($i.Version -lt $FixedVersion) { 'VULNERABLE' } else { 'ok' })
-        Write-Log ('  ' + $i.Scope.PadRight(7) + ' ' + $i.Dir + '  ' + $i.Version + '  ' + $state + $who) -Level $(if ($state -eq 'ok') { 'INFO' } else { 'WARN' })
+        $src = ' (' + $i.Source + $(if ($i.Source -eq 'registration' -and $i.FileVersion) { ', spark-windows-app.dll ' + $i.FileVersion } else { '' }) + ')'
+        Write-Log ('  ' + $i.Scope.PadRight(7) + ' ' + $i.Dir + '  ' + $i.Version + $src + '  ' + $state + $who) -Level $(if ($state -eq 'ok') { 'INFO' } else { 'WARN' })
     }
 }
 
@@ -408,24 +499,63 @@ function Get-InstallerCandidate {
     return $c
 }
 
+function Get-WbRemoteHead {
+    param([string]$Url)
+    try {
+        $h = Invoke-WebRequest -Uri $Url -Method Head -UseBasicParsing -TimeoutSec 60
+        $len = ('' + $h.Headers['Content-Length']).Trim()
+        return [pscustomobject]@{ Tag = (Get-WbRemoteTag -Url $Url -Length $len -LastModified ('' + $h.Headers['Last-Modified']).Trim()); Length = $len }
+    } catch {
+        Write-Log ('    HEAD ' + $Url + ' failed: ' + $_.Exception.Message) -Level WARN
+        return [pscustomobject]@{ Tag = ''; Length = '' }
+    }
+}
+
 function Get-WbInstaller {
+    # The pick is kept as Webex_<arch>.msi, a stable path: Active Setup's
+    # StubPath points at it, so a newer download must not rename it.
     param([string]$Arch)
     if (-not (Test-Path $StageDir)) { New-Item -ItemType Directory -Path $StageDir -Force | Out-Null }
-    $candidates = @()
-    $url = Get-WbDownloadUrl -Arch $Arch
+    $final = $StageDir + '\Webex_' + $Arch + '.msi'
+    $tagFile = $StageDir + '\Webex_' + $Arch + '.source.txt'
     $dl = $StageDir + '\Webex_download_' + $Arch + '.msi'
-    Write-Log ('  Download: ' + $url)
-    foreach ($attempt in 1..2) {
-        try {
-            Invoke-WebRequest -Uri $url -OutFile $dl -UseBasicParsing -TimeoutSec 600
-            $candidates += (Get-InstallerCandidate -Path $dl)
-            break
-        } catch {
-            $ex = $_.Exception; $msgs = @()
-            while ($ex) { $msgs += $ex.Message; $ex = $ex.InnerException }
-            Write-Log ('    Download attempt ' + $attempt + ' of 2 failed: ' + ($msgs -join ' | ')) -Level WARN
-            Remove-Item -LiteralPath $dl -Force -ErrorAction SilentlyContinue
+    $url = Get-WbDownloadUrl -Arch $Arch
+    $candidates = @()
+
+    $cachedFiles = @(Get-ChildItem -LiteralPath $StageDir -Filter 'Webex_*.msi' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ieq ('Webex_' + $Arch + '.msi') -or $_.Name -match ('^(?i)Webex_\d+(\.\d+){3}_' + $Arch + '\.msi$') })
+    $cached = @()
+    foreach ($f in $cachedFiles) {
+        Write-Log ('  Cached: ' + $f.FullName)
+        $cached += (Get-InstallerCandidate -Path $f.FullName)
+    }
+    $cachedPick = Select-WbInstaller -Candidates $cached -Fixed $FixedVersion -Arch $Arch
+    $cachedTag = $(if (Test-Path -LiteralPath $tagFile) { ('' + (Get-Content -LiteralPath $tagFile -Raw)).Trim() } else { '' })
+    $head = Get-WbRemoteHead -Url $url
+    $remoteTag = $head.Tag
+    $cachedLength = $(if ($cachedPick) { (Get-Item -LiteralPath $cachedPick.Path).Length } else { 0 })
+    $decision = Get-WbCacheDecision -CacheValid ([bool]$cachedPick) -CachedTag $cachedTag -RemoteTag $remoteTag -CachedLength $cachedLength -RemoteLength $head.Length
+    $downloaded = $false
+    if ($decision -eq 'UseCache') {
+        Write-Log ('  Using the cached MSI; ' + $(if ($remoteTag) { 'the permalink still serves the same file.' } else { 'the permalink could not be checked.' }))
+        $candidates += $cachedPick
+    } else {
+        if ($cachedPick) { Write-Log '  The permalink serves a different file than the cache: downloading.' }
+        Write-Log ('  Download: ' + $url)
+        foreach ($attempt in 1..2) {
+            try {
+                Invoke-WebRequest -Uri $url -OutFile $dl -UseBasicParsing -TimeoutSec 900
+                $candidates += (Get-InstallerCandidate -Path $dl)
+                $downloaded = $true
+                break
+            } catch {
+                $ex = $_.Exception; $msgs = @()
+                while ($ex) { $msgs += $ex.Message; $ex = $ex.InnerException }
+                Write-Log ('    Download attempt ' + $attempt + ' of 2 failed: ' + ($msgs -join ' | ')) -Level WARN
+                Remove-Item -LiteralPath $dl -Force -ErrorAction SilentlyContinue
+            }
         }
+        if ($cachedPick) { $candidates += $cachedPick }
     }
     $stagedDirs = @($PSScriptRoot, 'C:\') | Where-Object { $_ } | Sort-Object -Unique
     foreach ($d in $stagedDirs) {
@@ -436,8 +566,13 @@ function Get-WbInstaller {
     }
     $pick = Select-WbInstaller -Candidates $candidates -Fixed $FixedVersion -Arch $Arch
     if (-not $pick) { return $null }
-    $final = $StageDir + '\Webex_' + $pick.Version + '_' + $Arch + '.msi'
     if ($pick.Path -ne $final) { Copy-Item -LiteralPath $pick.Path -Destination $final -Force }
+    $pickIsCache = ($cachedPick -and $pick.Path -eq $cachedPick.Path)
+    if ($remoteTag -and (($downloaded -and $pick.Path -eq $dl) -or ($pickIsCache -and $decision -eq 'UseCache'))) {
+        Set-Content -LiteralPath $tagFile -Value $remoteTag
+    } elseif (-not $pickIsCache) {
+        Remove-Item -LiteralPath $tagFile -Force -ErrorAction SilentlyContinue
+    }
     Get-ChildItem -LiteralPath $StageDir -Filter 'Webex_*.msi' -File -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -ne $final } | Remove-Item -Force -ErrorAction SilentlyContinue
     return [pscustomobject]@{ Path = $final; Version = $pick.Version }
@@ -527,7 +662,7 @@ Write-Log '=============================================='
 Write-Log ''
 Write-Log '[1/4] Inventory'
 $profiles = @(Get-UserProfiles)
-$items = @(Get-WbInstalls -Profiles $profiles | Sort-Object -Property @{ Expression = { $_.Scope -ne 'Machine' } })
+$items = @(Get-WbInstalls -Profiles $profiles -Registrations @(Get-WbRegistrations) | Sort-Object -Property @{ Expression = { $_.Scope -ne 'Machine' } })
 Write-WbInstalls -Items $items
 $au = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Cisco Spark Native' -Name AutoUpgradeEnabled -ErrorAction SilentlyContinue).AutoUpgradeEnabled
 Write-Log ('  Webex AutoUpgradeEnabled (HKLM): ' + $(if ($null -eq $au) { 'not set (per-user installs upgrade themselves while running)' } elseif (('' + $au) -eq '0') { '0 (Webex self-update turned off)' } else { '' + $au }))
@@ -614,7 +749,7 @@ if ($DryRun) {
 Write-Log ''
 Write-Log '[4/4] Verification'
 Start-Sleep -Seconds 3
-$after = @(Get-WbInstalls -Profiles $profiles)
+$after = @(Get-WbInstalls -Profiles $profiles -Registrations @(Get-WbRegistrations))
 foreach ($a in $after) {
     $before = @($items | Where-Object { $_.Dir -eq $a.Dir })[0]
     if ($before) { $a.Action = $before.Action; $a.Result = $before.Result }

@@ -41,6 +41,60 @@ Assert-True ((ConvertTo-WbVersion -Text '44.8.0.30404') -ge $FixedVersion) 'firs
 Assert-True ((ConvertTo-WbVersion -Text '46.11.0.36194') -ge $FixedVersion) 'the 2026-12-01 permalink build is fixed'
 Assert-Eq (ConvertTo-WbVersion -Text 'n/a') '' 'unreadable version is null'
 
+# --- Which version a copy has (CSLT-217 run, 2026-12-01 13:09) ------------------
+# v1 logged grobinson's copy as 1.0.0.2: the 44.7 MSI has no Webex.exe, and the
+# CiscoCollabHost.exe launcher stub it fell back to is versioned 1.0.0.2.
+# File table of WebexTeamsDesktop-Windows-Gold/Webex.msi (44.7.0.30285):
+#   CiscoCollabHost.exe 1.0.0.2, spark-windows-app.dll 44.7.0.30285, no Webex.exe.
+# MSI sets ARPINSTALLLOCATION = [INSTALL_ROOT] (trailing backslash, as in the finding).
+$grobDir = 'C:\Users\grobinson\AppData\Local\Programs\Cisco Spark'
+$files447 = @{
+    ($grobDir + '\CiscoCollabHost.exe')   = '1.0.0.2'
+    ($grobDir + '\spark-windows-app.dll') = '44.7.0.30285'
+}
+$read447 = { param($Path) $files447[$Path] }
+$grobReg = [pscustomobject]@{ Sid = 'S-1-5-21-1-2-3-1002'; DisplayName = 'Webex'; DisplayVersion = '44.7.0.30285'; Publisher = 'Cisco Systems, Inc'; InstallLocation = ($grobDir + '\') }
+$v = Get-WbItemVersion -Dir $grobDir -Registrations @($grobReg) -ReadFileVersion $read447
+Assert-Eq $v.Version '44.7.0.30285' 'CSLT-217: grobinson''s copy reads 44.7.0.30285, as Tenable reports'
+Assert-Eq $v.Source 'registration' 'CSLT-217: version comes from the installer registration'
+Assert-Eq $v.FileVersion '44.7.0.30285' 'spark-windows-app.dll is logged alongside'
+$v = Get-WbItemVersion -Dir $grobDir -Registrations @() -ReadFileVersion $read447
+Assert-Eq $v.Version '44.7.0.30285' 'no registration: spark-windows-app.dll, not the 1.0.0.2 stub'
+Assert-Eq $v.Source 'spark-windows-app.dll' 'no registration: source is the app DLL'
+$stubOnly = @{ ($grobDir + '\CiscoCollabHost.exe') = '1.0.0.2' }
+$v = Get-WbItemVersion -Dir $grobDir -Registrations @() -ReadFileVersion { param($Path) $stubOnly[$Path] }
+Assert-Eq $v.Source 'none' 'CiscoCollabHost.exe alone never supplies a version'
+$files4611 = @{ ($grobDir + '\Webex.exe') = '46.11.0.36194'; ($grobDir + '\spark-windows-app.dll') = '46.11.0.36194'; ($grobDir + '\CiscoCollabHost.exe') = '46.11.0.36194' }
+$v = Get-WbItemVersion -Dir $grobDir -Registrations @() -ReadFileVersion { param($Path) $files4611[$Path] }
+Assert-Eq $v.Version '46.11.0.36194' '46.11 copy without a registration reads the DLL'
+
+$regs = @(
+    $grobReg,
+    [pscustomobject]@{ Sid = 'S-1-5-21-1-2-3-1002'; DisplayName = 'Cisco Webex Meetings'; DisplayVersion = '45.0.0.0'; Publisher = 'Cisco Webex LLC'; InstallLocation = ($grobDir + '\') },
+    [pscustomobject]@{ Sid = 'S-1-5-21-1-2-3-1002'; DisplayName = 'Webex'; DisplayVersion = '99.0.0.0'; Publisher = 'Not Cisco (Contoso)'; InstallLocation = ($grobDir + '\') },
+    [pscustomobject]@{ Sid = 'S-1-5-18'; DisplayName = 'Webex'; DisplayVersion = '46.11.0.36194'; Publisher = 'Cisco Systems, Inc'; InstallLocation = 'C:\Program Files\Cisco Spark\' }
+)
+Assert-Eq (Select-WbRegistration -Entries $regs -Dir 'c:\users\GROBINSON\AppData\Local\Programs\Cisco Spark').DisplayVersion '44.7.0.30285' 'registration match ignores case and the trailing backslash; other products ignored'
+Assert-Eq (Select-WbRegistration -Entries $regs -Dir 'C:\Program Files\Cisco Spark').DisplayVersion '46.11.0.36194' 'per-machine registration matches its own folder'
+Assert-Eq (Select-WbRegistration -Entries $regs -Dir 'C:\Users\other\AppData\Local\Programs\Cisco Spark') '' 'no registration for another folder'
+Assert-Eq (Get-WbRegistrationScope -Sid 'S-1-5-18') 'Machine' 'UserData\S-1-5-18 is per-machine'
+Assert-Eq (Get-WbRegistrationScope -Sid 'S-1-5-21-1-2-3-1002') 'User' 'UserData\<user SID> is per-user'
+Assert-True ((Get-Content -LiteralPath $scriptPath -Raw) -notmatch 'FileVersionText[^\r\n]*CiscoCollabHost') 'script never reads CiscoCollabHost.exe for a version'
+
+# --- Cached MSI (v1 never checked its cache: 9.5 min download on every run) ------
+$u = 'https://binaries.webex.com/WebexOfclDesktop-Win-64-Gold/Webex_en.msi'
+$tag = Get-WbRemoteTag -Url $u -Length '296075264' -LastModified 'Tue, 03 Nov 2026 19:38:12 GMT'
+Assert-Eq $tag ($u + '|296075264|Tue, 03 Nov 2026 19:38:12 GMT') 'remote tag from HEAD'
+Assert-Eq (Get-WbRemoteTag -Url $u -Length '' -LastModified '') '' 'empty HEAD gives no tag'
+Assert-Eq (Get-WbCacheDecision -CacheValid $true -CachedTag $tag -RemoteTag $tag -CachedLength 296075264 -RemoteLength '296075264') 'UseCache' 'same file on the permalink: no download'
+Assert-Eq (Get-WbCacheDecision -CacheValid $true -CachedTag $tag -RemoteTag ($u + '|300000000|Tue, 01 Dec 2026 10:00:00 GMT') -CachedLength 296075264 -RemoteLength '300000000') 'Download' 'new release on the permalink: download'
+Assert-Eq (Get-WbCacheDecision -CacheValid $true -CachedTag '' -RemoteTag $tag -CachedLength 296075264 -RemoteLength '296075264') 'UseCache' 'v1 cache (no tag) of the same size is reused'
+Assert-Eq (Get-WbCacheDecision -CacheValid $true -CachedTag '' -RemoteTag $tag -CachedLength 1 -RemoteLength '296075264') 'Download' 'v1 cache of a different size is replaced'
+Assert-Eq (Get-WbCacheDecision -CacheValid $true -CachedTag $tag -RemoteTag '' -CachedLength 296075264 -RemoteLength '') 'UseCache' 'HEAD failed: valid cache is used'
+Assert-Eq (Get-WbCacheDecision -CacheValid $false -CachedTag $tag -RemoteTag $tag -CachedLength 296075264 -RemoteLength '296075264') 'Download' 'invalid cache (unsigned, old) is never used'
+$src = Get-Content -LiteralPath $scriptPath -Raw
+Assert-True ($src -match [regex]::Escape('$final = $StageDir + ''\Webex_'' + $Arch + ''.msi''')) 'cached MSI has a stable path for Active Setup'
+
 # --- Architecture and permalinks ----------------------------------------------
 Assert-Eq (Get-WbArch -ProcArch 'x86' -ProcArchW6432 'AMD64') 'x64' '32-bit EC agent on 64-bit Windows is x64'
 Assert-Eq (Get-WbArch -ProcArch 'ARM64' -ProcArchW6432 '') 'arm64' 'ARM64 matches MSI_ARCHTYPE arm64'
@@ -106,6 +160,9 @@ Assert-True ($us -match 'Cisco Spark Native.+OriginalInstallPath') 'per-user fix
 Assert-True ($us -match '/x ') 'per-user fix removes its copy when a per-machine one exists'
 Assert-True ($us -match 'SessionId -eq \$session') 'per-user fix only waits on Webex in its own session'
 Assert-True ($us -match 'exit 75') 'per-user fix stops when Webex is running'
+Assert-True ($us -match 'DisplayVersion') 'per-user fix reads its own registration version'
+Assert-True ($us -match 'spark-windows-app\.dll') 'per-user fix falls back to the app DLL'
+Assert-True ($us -notmatch 'CiscoCollabHost\.exe') 'per-user fix never reads the launcher stub'
 Assert-True ($us -notmatch [char]34) 'per-user fix has no literal double quote'
 $enc = Get-EncodedCommandLine -Script $us
 Assert-Eq ([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(($enc -split ' ')[-1]))) $us 'encoded command decodes to the fix script'
