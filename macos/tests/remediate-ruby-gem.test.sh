@@ -146,6 +146,51 @@ printf '%s\n' /Library/Ruby/Gems/2.6.0/specifications/net-imap-0.4.9.1.gemspec >
 check 'branch mode installs on the vulnerable branch' \
   "$(system_install_requirements "$fix/sysbr.list" 2.6.0)" '>= 0.4.25, < 0.5'
 
+# --- CSPRMB-14-A (2026-12-02): spec cache, brew lock --------------------------
+check_rc 'RubyGems remote spec cache is not an install' 0 is_spec_cache \
+  '/Users/bucker/.gem/specs/rubygems.org%443/quick/Marshal.4.8/rexml-3.2.5.gemspec'
+check_rc 'GEM_SPEC_CACHE elsewhere is not an install' 0 is_spec_cache \
+  '/tmp/cache/index.rubygems.org%443/quick/Marshal.4.8/rexml-3.2.5.gemspec'
+check_rc '--user-install specs are real installs' 1 is_spec_cache \
+  '/Users/bucker/.gem/ruby/2.6.0/specifications/rexml-3.2.5.gemspec'
+check_rc 'system Ruby spec is a real install' 1 is_spec_cache \
+  '/Library/Ruby/Gems/2.6.0/specifications/rexml-3.2.5.gemspec'
+
+GEM=rexml
+apply_thresholds '3.4.4' 0
+c14="$fix/csprmb14"
+BREW_PREFIX="$c14/opt/homebrew"
+PORTABLE_ROOT=""
+mkdir -p "$BREW_PREFIX/Cellar/fastlane/2.242.0/libexec/specifications" "$BREW_PREFIX/Cellar/cocoapods/1.16.2/libexec/specifications"
+: > "$BREW_PREFIX/Cellar/fastlane/2.242.0/libexec/specifications/rexml-3.4.4.gemspec"
+: > "$BREW_PREFIX/Cellar/cocoapods/1.16.2/libexec/specifications/rexml-3.4.0.gemspec"
+printf '%s\n' "$BREW_PREFIX/Cellar/fastlane/2.242.0/libexec/specifications/rexml-3.4.4.gemspec" \
+  "$BREW_PREFIX/Cellar/cocoapods/1.16.2/libexec/specifications/rexml-3.4.0.gemspec" > "$c14.list"
+check 'fastlane vendoring rexml 3.4.4 is not upgraded; cocoapods 3.4.0 is' "$(vulnerable_formulae "$c14.list")" 'cocoapods'
+
+check_rc 'brew update lock is recognised' 0 is_brew_lock_error 'Error: Another `brew update` process is already running.
+Please wait for it to finish or terminate it to continue.'
+check_rc 'formula lock is recognised' 0 is_brew_lock_error 'Error: A `brew upgrade fastlane` process has already locked /opt/homebrew/Cellar/fastlane.'
+check_rc 'an ordinary brew error is not a lock' 1 is_brew_lock_error 'Error: No available formula with the name "fastlanex".'
+
+lockcount="$fix/lockcount"; : > "$lockcount"
+locked_twice() {
+  echo x >> "$lockcount"
+  if [ "$(wc -l < "$lockcount" | tr -d ' ')" -le 2 ]; then
+    echo 'Error: Another `brew update` process is already running.'; return 1
+  fi
+  echo 'fastlane 2.242.0 already installed'; return 0
+}
+rc=0; out=$(retry_brew_lock 4 0 locked_twice 2>/dev/null) || rc=$?
+check 'brew lock: retried until free' "$(wc -l < "$lockcount" | tr -d ' ')" 3
+check 'brew lock: last output returned' "$out" 'fastlane 2.242.0 already installed'
+check 'brew lock: last exit code returned' "$rc" 0
+: > "$lockcount"
+always_locked() { echo x >> "$lockcount"; echo 'Error: Another `brew update` process is already running.'; return 1; }
+rc=0; out=$(retry_brew_lock 3 0 always_locked 2>/dev/null) || rc=$?
+check 'brew lock: gives up after the try budget' "$(wc -l < "$lockcount" | tr -d ' ')" 3
+check 'brew lock: failure is returned' "$rc" 1
+
 if [ "$fail" -ne 0 ]; then
   echo "tests failed"
   exit 1

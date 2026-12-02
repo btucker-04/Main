@@ -127,6 +127,86 @@ check 'webrick default only: Homebrew install skipped' "$(has "$t/out" 'No outda
 check 'webrick default only: no gem install at all' "$([ -f "$t/gem.calls" ] && echo called || echo none)" none
 check 'webrick default only: listed OUTDATED' "$(has "$t/out" 'OUTDATED          1.9.1')" yes
 
+# 8. CSPRMB-14-A (2026-12-02), GEM=rexml THRESHOLDS=3.4.4:
+#    - ~/.gem/specs/rubygems.org%443/quick/Marshal.4.8/*.gemspec (RubyGems' remote
+#      spec cache) logged as 10 VULN copies, then KEEP "the only copy";
+#    - /usr/bin/gem install failed: Zscaler TLS interception, and
+#      Gem::FilePermissionError on the SIP-protected Ruby.framework gem dir.
+stage csprmb14
+: > "$sys/specifications/rexml-3.2.5.gemspec"; mkdir -p "$sys/gems/rexml-3.2.5"
+cache="$t/Users/bucker/.gem/specs/rubygems.org%443/quick/Marshal.4.8"
+mkdir -p "$cache"
+for v in 3.2.5 3.2.6 3.2.8 3.2.9 3.3.0 3.3.6 3.3.9 3.4.0 3.4.1 3.4.2 3.4.4; do : > "$cache/rexml-$v.gemspec"; done
+mkdir -p "$t/kc"
+: > "$t/kc/System.keychain"; : > "$t/kc/SystemRootCertificates.keychain"
+cat > "$t/bin/security" <<'EOF'
+#!/bin/bash
+echo "security $*" >> "$FAKE_CALLS"
+[ "$1" = find-certificate ] || exit 1
+case "$4" in
+  */System.keychain) printf -- '-----BEGIN CERTIFICATE-----\nZSCALER\n-----END CERTIFICATE-----\n' ;;
+  *) printf -- '-----BEGIN CERTIFICATE-----\nPUBLICROOT\n-----END CERTIFICATE-----\n' ;;
+esac
+EOF
+cat > "$t/bin/gem" <<'EOF'
+#!/bin/bash
+echo "gem $* SSL_CERT_FILE=${SSL_CERT_FILE:-}" >> "$FAKE_CALLS"
+[ "$1" = install ] || exit 0
+if [ -z "${SSL_CERT_FILE:-}" ] || ! grep -q ZSCALER "$SSL_CERT_FILE" 2>/dev/null; then
+  echo "ERROR:  SSL verification error at depth 1: unable to get local issuer certificate (20)"
+  echo "ERROR:  You must add /C=US/ST=California/O=Zscaler Inc./CN=Zscaler Root CA to your local trusted store"
+  exit 2
+fi
+dir=""; prev=""
+for a in "$@"; do [ "$prev" = --install-dir ] && dir=$a; prev=$a; done
+if [ -z "$dir" ]; then
+  echo "ERROR:  While executing gem ... (Gem::FilePermissionError)"
+  echo "    You don't have write permissions for the /System/Library/Frameworks/Ruby.framework/Versions/2.6/usr/lib/ruby/gems/2.6.0 directory."
+  exit 1
+fi
+v=$(cat "$FAKE_JSON/$2.latest")
+mkdir -p "$dir/specifications" "$dir/gems/$2-$v"
+: > "$dir/specifications/$2-$v.gemspec"
+echo "Successfully installed $2-$v"
+EOF
+chmod +x "$t/bin/security" "$t/bin/gem"
+run14() {
+  USERS_ROOT="$t/Users" SECURITY_BIN="$t/bin/security" \
+    CA_KEYCHAINS="$t/kc/System.keychain $t/kc/SystemRootCertificates.keychain" \
+    GEM=rexml THRESHOLDS=3.4.4 run
+}
+rc=$(run14)
+check 'CSPRMB-14-A: exit 0' "$rc" 0
+check 'CSPRMB-14-A: spec cache is not inventory (one VULN)' "$(grep -c '  VULN ' "$t/out")" 1
+check 'CSPRMB-14-A: spec cache counted and named' "$(has "$t/out" 'Skipped 11 RubyGems spec-cache entries')" yes
+check 'CSPRMB-14-A: no KEEP "only copy" for cache entries' "$(has "$t/out" 'refusing to remove the only copy')" no
+check 'CSPRMB-14-A: CA bundle from both System keychains' "$(has "$t/out" 'CA bundle for gem/curl: 2 certificates')" yes
+check 'CSPRMB-14-A: gem got SSL_CERT_FILE' "$(grep -c 'gem install rexml .*SSL_CERT_FILE=/tmp/rubygem_ca_' "$t/gem.calls")" 1
+check 'CSPRMB-14-A: gem installs into /Library/Ruby/Gems/2.6.0' "$(has "$t/gem.calls" "gem install rexml --no-document --install-dir $sys ")" yes
+check 'CSPRMB-14-A: 3.4.4 installed beside 3.2.5' "$([ -f "$sys/specifications/rexml-3.4.4.gemspec" ] && echo present || echo gone)" present
+check 'CSPRMB-14-A: vulnerable 3.2.5 removed' "$([ -f "$sys/specifications/rexml-3.2.5.gemspec" ] && echo present || echo gone)" gone
+check 'CSPRMB-14-A: outdated cache entries purged' "$(ls "$cache" | tr '\n' ' ')" 'rexml-3.4.4.gemspec '
+check 'CSPRMB-14-A: CA bundle removed afterwards' "$(ls /tmp/rubygem_ca_* 2>/dev/null | wc -l | tr -d ' ')" 0
+
+# 8b. PURGE_SPEC_CACHE=0 leaves the cache; it still never counts as a copy.
+stage csprmb14keep
+: > "$sys/specifications/rexml-3.4.4.gemspec"
+cache="$t/Users/bucker/.gem/specs/rubygems.org%443/quick/Marshal.4.8"
+mkdir -p "$cache"; : > "$cache/rexml-3.2.5.gemspec"
+rc=$(USERS_ROOT="$t/Users" SECURITY_BIN=/nonexistent GEM=rexml THRESHOLDS=3.4.4 PURGE_SPEC_CACHE=0 run)
+check 'cache only, PURGE_SPEC_CACHE=0: exit 0' "$rc" 0
+check 'cache only, PURGE_SPEC_CACHE=0: cache left' "$([ -f "$cache/rexml-3.2.5.gemspec" ] && echo present || echo gone)" present
+check 'no keychain export: warned' "$(has "$t/out" 'could not export a CA bundle')" yes
+
+# 8c. No CA bundle behind Zscaler: install fails, 3.2.5 kept, cause named.
+stage csprmb14noca
+: > "$sys/specifications/rexml-3.2.5.gemspec"
+cp "$root/csprmb14/bin/gem" "$t/bin/gem"
+rc=$(USERS_ROOT="$t/Users" SECURITY_BIN=/nonexistent GEM=rexml THRESHOLDS=3.4.4 run)
+check 'Zscaler without CA bundle: exit 2' "$rc" 2
+check 'Zscaler without CA bundle: 3.2.5 kept' "$([ -f "$sys/specifications/rexml-3.2.5.gemspec" ] && echo present || echo gone)" present
+check 'Zscaler without CA bundle: cause named' "$(has "$t/out" 'TLS inspection rejected the fetch')" yes
+
 if [ "$fail" -ne 0 ]; then
   echo "tests failed"
   exit 1

@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-# remediate-ruby-gem.sh  (v4)
+# remediate-ruby-gem.sh  (v4.1)
 # Generic remediation for a vulnerable Ruby gem on macOS.
 # Platform : macOS (bash 3.2 compatible) | Deploy: Mosyle (runs as root)
 #
@@ -111,6 +111,23 @@
 #     itself a vulnerability. Use explicit THRESHOLDS to make such copies
 #     exit 2 for a known advisory.
 #
+# v4.1 (CSPRMB-14-A, 2026-12-02, GEM=rexml THRESHOLDS=3.4.4):
+#   * ~/.gem/specs/<source>/quick/Marshal.4.8/*.gemspec is RubyGems' remote
+#     spec cache, not an install. v4 logged ten entries there as VULN, then
+#     KEEP "the only copy". The cache is now skipped by every inventory pass;
+#     PURGE_SPEC_CACHE=1 (default) deletes its entries below the floor.
+#   * /usr/bin/gem install failed on Zscaler TLS interception: Ruby's OpenSSL
+#     does not read the keychain. Every gem call (and the rubygems.org
+#     lookup) now gets a CA bundle exported from the System keychains as
+#     SSL_CERT_FILE.
+#   * It then hit Gem::FilePermissionError on the SIP-protected
+#     Ruby.framework gem dir; step 2c now passes --install-dir
+#     /Library/Ruby/Gems/<abi>, where the outdated spec lives.
+#   * brew upgrade fastlane hit "Another brew update process is already
+#     running" although fastlane 2.242.0 already vendored rexml 3.4.4. Only a
+#     formula with an outdated vendored copy, and that brew reports
+#     outdated, is upgraded; brew lock errors are retried with a wait.
+#
 # PER-BRANCH THRESHOLDS: gems are commonly fixed independently per minor line.
 # A flat "greater than X" test is wrong and has caused a real bug here -- a
 # net-imap 0.6.3 spec satisfied a flat >= 0.5.14 check while being vulnerable in
@@ -133,6 +150,8 @@
 #   SYSTEM_RUBY=0                   (optional) never install into macOS Ruby
 #   NO_INSTALL=1                    (optional) clean up only; never install
 #   DRY_RUN=1                       (optional) report only, delete nothing
+#   PURGE_SPEC_CACHE=0              (optional) keep outdated ~/.gem/specs
+#                                   cache entries (never counted either way)
 #
 # Examples:
 #   (no arguments)                  rexml + webrick at latest, net-imap per branch
@@ -185,6 +204,7 @@ CFG_GEMS="rexml net-imap=branch webrick"
 CFG_SYSTEM_RUBY="1"
 CFG_NO_INSTALL="0"
 CFG_DRY_RUN="0"
+CFG_PURGE_SPEC_CACHE="1"
 
 # Positional args win, then environment, then the CONFIG block above.
 if [ -n "${1:-}" ]; then
@@ -202,11 +222,18 @@ THRESHOLDS=""
 SYSTEM_RUBY="${SYSTEM_RUBY:-$CFG_SYSTEM_RUBY}"
 NO_INSTALL="${NO_INSTALL:-$CFG_NO_INSTALL}"
 DRY_RUN="${DRY_RUN:-$CFG_DRY_RUN}"
+PURGE_SPEC_CACHE="${PURGE_SPEC_CACHE:-$CFG_PURGE_SPEC_CACHE}"
 
 # macOS system Ruby locations; overridable only so the tests can stage a fake one.
 SYS_RUBY_ROOT="${SYS_RUBY_ROOT:-/Library/Ruby}"
 SYS_GEM_BIN="${SYS_GEM_BIN:-/usr/bin/gem}"
 SYS_RUBY_BIN="${SYS_RUBY_BIN:-/usr/bin/ruby}"
+USERS_ROOT="${USERS_ROOT:-/Users}"
+SECURITY_BIN="${SECURITY_BIN:-/usr/bin/security}"
+CA_KEYCHAINS="${CA_KEYCHAINS:-/Library/Keychains/System.keychain /System/Library/Keychains/SystemRootCertificates.keychain}"
+BREW_LOCK_TRIES="${BREW_LOCK_TRIES:-4}"
+BREW_LOCK_WAIT="${BREW_LOCK_WAIT:-30}"
+CA_BUNDLE=""
 
 LOG_DIR="${LOG_DIR:-/var/log/composecure}"
 LOG_FILE="$LOG_DIR/ruby_gem_remediation.log"
@@ -237,7 +264,7 @@ thresholds_for_spec() {
     esac
 }
 fetch_release_list() {
-    curl -fsS --max-time 30 "https://rubygems.org/api/v1/versions/$1.json" 2>/dev/null | release_versions
+    curl -fsS --max-time 30 ${CA_BUNDLE:+--cacert "$CA_BUNDLE"} "https://rubygems.org/api/v1/versions/$1.json" 2>/dev/null | release_versions
 }
 
 version_ge() { [ "$(printf '%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]; }
@@ -412,13 +439,79 @@ unfixable_reason() {
     esac
 }
 
+# RubyGems' remote spec cache (~/.gem/specs/<source>/quick/Marshal.4.8/, or
+# $GEM_SPEC_CACHE) holds index metadata for every version `gem` has looked up.
+# Nothing loads from it, so it is never an installed copy (CSPRMB-14-A had ten).
+is_spec_cache() { case "$1" in */.gem/specs/*|*/quick/Marshal.*/*) return 0 ;; *) return 1 ;; esac; }
+
+# Installed specs -> $1; spec-cache entries -> $2 (optional).
 collect_specs() {
     : > "$1"
+    [ -n "${2:-}" ] && : > "$2"
     for root in $SEARCH_ROOTS; do
         [ -d "$root" ] || continue
-        find "$root" -name "${GEM}-*.gemspec" -type f 2>/dev/null >> "$1" || true
+        find "$root" -name "${GEM}-*.gemspec" -type f 2>/dev/null || true
+    done | sort -u | while IFS= read -r cs_f; do
+        if is_spec_cache "$cs_f"; then
+            if [ -n "${2:-}" ]; then echo "$cs_f" >> "$2"; fi
+        else
+            echo "$cs_f" >> "$1"
+        fi
     done
-    sort -u "$1" -o "$1"
+}
+
+# Formulae with a vendored copy below the floor. A formula whose copies are
+# all current needs no brew upgrade (CSPRMB-14-A: fastlane 2.242.0 already
+# vendored rexml 3.4.4, and its upgrade then hit the brew lock).
+vulnerable_formulae() {
+    vf=""
+    while IFS= read -r vf_spec; do
+        [ -f "$vf_spec" ] || continue
+        vf_sc=$(scope_of "$vf_spec")
+        case "$vf_sc" in FORMULA:*) ;; *) continue ;; esac
+        vf_ver=$(spec_version "$(basename "$vf_spec")")
+        [ "$vf_ver" = "$(basename "$vf_spec")" ] && continue
+        vf_need=$(required_for "$vf_ver")
+        [ -n "$vf_need" ] || continue
+        version_ge "$vf_ver" "$vf_need" && continue
+        vf_f="${vf_sc#FORMULA:}"
+        case " $vf " in *" $vf_f "*) ;; *) vf="${vf:+$vf }$vf_f" ;; esac
+    done < "$1"
+    echo "$vf"
+}
+
+is_brew_lock_error() {
+    printf '%s' "$1" | grep -qiE 'already running|has already locked|another active homebrew'
+}
+# retry_brew_lock <tries> <wait seconds> <command...>: re-runs the command while
+# another brew process holds the lock, waiting wait*attempt between tries.
+# Prints the last output; returns the last exit code.
+retry_brew_lock() {
+    rb_tries=$1; rb_wait=$2; shift 2; rb_n=1
+    while :; do
+        rb_out=$("$@" 2>&1); rb_rc=$?
+        if ! is_brew_lock_error "$rb_out" || [ "$rb_n" -ge "$rb_tries" ]; then
+            printf '%s\n' "$rb_out"
+            return "$rb_rc"
+        fi
+        log "  Another brew process holds the lock (try $rb_n/$rb_tries); waiting $((rb_wait * rb_n))s..." >&2
+        sleep $((rb_wait * rb_n))
+        rb_n=$((rb_n + 1))
+    done
+}
+
+# Ruby's OpenSSL does not read the keychain, so behind Zscaler (TLS inspection)
+# every gem fetch fails with "You must add ... Zscaler Root CA to your local
+# trusted store". The System keychain holds the MDM-pushed Zscaler root and
+# SystemRootCertificates the public roots; both together are a full bundle.
+build_ca_bundle() {
+    : > "$1"
+    [ -x "$SECURITY_BIN" ] || return 1
+    for cb_kc in $CA_KEYCHAINS; do
+        [ -f "$cb_kc" ] || continue
+        "$SECURITY_BIN" find-certificate -a -p "$cb_kc" >> "$1" 2>/dev/null || true
+    done
+    grep -q 'BEGIN CERTIFICATE' "$1"
 }
 
 # Unit tests source this file for required_for / version_ge; stop before the run.
@@ -464,7 +557,7 @@ run_as_user() {
     sudo -u "$BREW_USER" \
         HOME="/Users/$BREW_USER" \
         PATH="$BREW_PREFIX/opt/ruby/bin:$BREW_PREFIX/bin:$BREW_PREFIX/sbin:/usr/bin:/bin" \
-        NONINTERACTIVE=1 "$@"
+        NONINTERACTIVE=1 ${CA_BUNDLE:+SSL_CERT_FILE="$CA_BUNDLE"} "$@"
 }
 
 run_brew() {
@@ -472,6 +565,7 @@ run_brew() {
         HOME="/Users/$BREW_USER" \
         PATH="$BREW_PREFIX/bin:$BREW_PREFIX/sbin:/usr/bin:/bin:/usr/sbin:/sbin" \
         NONINTERACTIVE=1 \
+        ${CA_BUNDLE:+SSL_CERT_FILE="$CA_BUNDLE"} \
         "$BREW_PREFIX/bin/brew" "$@"
 }
 
@@ -498,20 +592,43 @@ if [ -n "$BREW_PREFIX" ]; then
         log "Homebrew portable-ruby root: $PORTABLE_ROOT (current: ${PORTABLE_CURRENT:-unknown})"
     fi
 fi
-for udir in /Users/*; do
+for udir in "$USERS_ROOT"/*; do
     [ -d "$udir/.rbenv" ] && SEARCH_ROOTS="$SEARCH_ROOTS $udir/.rbenv"
     [ -d "$udir/.gem" ]   && SEARCH_ROOTS="$SEARCH_ROOTS $udir/.gem"
 done
 
-: > "$WORK/specs"
-for root in $SEARCH_ROOTS; do
-    [ -d "$root" ] || continue
-    find "$root" -name "${GEM}-*.gemspec" -type f 2>/dev/null >> "$WORK/specs" || true
-done
-sort -u "$WORK/specs" -o "$WORK/specs"
+collect_specs "$WORK/specs" "$WORK/cache"
+CACHE_OLD=0
+while IFS= read -r spec; do
+    ver=$(spec_version "$(basename "$spec")")
+    need=$(required_for "$ver")
+    if [ -n "$need" ] && ! version_ge "$ver" "$need"; then
+        echo "$spec" >> "$WORK/cache_old"; CACHE_OLD=$((CACHE_OLD+1))
+    fi
+done < "$WORK/cache"
+if [ -s "$WORK/cache" ]; then
+    log "  Skipped $(wc -l < "$WORK/cache" | tr -d ' ') RubyGems spec-cache entries (~/.gem/specs/.../quick):"
+    log "  index metadata from gem lookups, not installed gems ($CACHE_OLD below the floor)."
+fi
+purge_spec_cache() {
+    [ -s "$WORK/cache_old" ] || return 0
+    if [ "$PURGE_SPEC_CACHE" != "1" ]; then
+        log "  PURGE_SPEC_CACHE=0 -- leaving $CACHE_OLD outdated spec-cache entries."
+        return 0
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        log "  [DRY_RUN] Would delete $CACHE_OLD outdated spec-cache entries (gem refetches on demand)."
+        return 0
+    fi
+    pc_n=0
+    while IFS= read -r spec; do rm -f "$spec" && pc_n=$((pc_n+1)); done < "$WORK/cache_old"
+    log "  CACHE    deleted $pc_n outdated spec-cache entries (gem refetches them on demand)."
+    : > "$WORK/cache_old"
+}
 
 if [ ! -s "$WORK/specs" ]; then
-    log "  No $GEM gemspecs found anywhere. Nothing to remediate."
+    log "  No installed $GEM gemspecs found anywhere. Nothing to remediate."
+    purge_spec_cache
     log "===== END ====="
     exit 0
 fi
@@ -537,6 +654,7 @@ done < "$WORK/specs"
 if [ "$VULN" -eq 0 ]; then
     log ""
     log "  No vulnerable $GEM spec present."
+    purge_spec_cache
     [ "$UNKNOWN" -eq 1 ] && { log "  (Some specs need review -- see REVIEW above.)"; log "===== END ====="; exit 2; }
     log "===== END ====="
     exit 0
@@ -610,19 +728,9 @@ fi
 # -----------------------------------------------------------------------
 log ""
 log "[2b] Homebrew formulae with a vendored $GEM..."
-FORMULAE=""
-while IFS= read -r spec; do
-    [ -f "$spec" ] || continue
-    sc=$(scope_of "$spec")
-    case "$sc" in
-        FORMULA:*)
-            f="${sc#FORMULA:}"
-            case " $FORMULAE " in *" $f "*) ;; *) FORMULAE="$FORMULAE $f" ;; esac
-            ;;
-    esac
-done < "$WORK/specs"
+FORMULAE=$(vulnerable_formulae "$WORK/specs")
 if [ -z "$FORMULAE" ]; then
-    log "  None -- no Cellar/<formula>/libexec (or similar) $GEM specs."
+    log "  None -- no Cellar/<formula> keg vendors an outdated $GEM."
 elif [ "$NO_INSTALL" = "1" ]; then
     log "  NO_INSTALL=1 -- not running brew upgrade for:$FORMULAE"
 elif [ -z "$BREW_USER" ] || [ -z "$BREW_PREFIX" ]; then
@@ -631,9 +739,20 @@ elif [ "$DRY_RUN" = "1" ]; then
     log "  [DRY_RUN] Would brew upgrade + cleanup for:$FORMULAE"
 else
     for f in $FORMULAE; do
+        OUT=$(retry_brew_lock "$BREW_LOCK_TRIES" "$BREW_LOCK_WAIT" run_brew outdated --quiet "$f")
+        if [ $? -eq 0 ] && [ -z "$OUT" ]; then
+            log "  $f is already the newest formula ($(formula_current_keg "$f")); no upgrade."
+            log "  Step 3 removes superseded $f kegs; a vulnerable CURRENT keg is reported."
+            continue
+        fi
+        is_brew_lock_error "$OUT" && log "  brew outdated $f: still locked; trying the upgrade anyway."
         log "  brew upgrade $f ..."
-        OUT=$(run_brew upgrade "$f" 2>&1); log "  $OUT"
-        OUT=$(run_brew cleanup "$f" 2>&1); log "  cleanup $f: $OUT"
+        OUT=$(retry_brew_lock "$BREW_LOCK_TRIES" "$BREW_LOCK_WAIT" run_brew upgrade "$f"); log "  $OUT"
+        if is_brew_lock_error "$OUT"; then
+            log "  brew stayed locked after $BREW_LOCK_TRIES tries; $f not upgraded. Re-run later."
+            continue
+        fi
+        OUT=$(retry_brew_lock "$BREW_LOCK_TRIES" "$BREW_LOCK_WAIT" run_brew cleanup "$f"); log "  cleanup $f: $OUT"
     done
 fi
 
@@ -644,7 +763,13 @@ fi
 if [ "$SYSTEM_VULN" -eq 1 ]; then
     log ""
     log "[2c] macOS system Ruby has an outdated non-default $GEM..."
-    SYS_REQS=$(system_install_requirements "$WORK/specs" "$(system_ruby_abi)")
+    SYS_ABI=$(system_ruby_abi)
+    SYS_REQS=$(system_install_requirements "$WORK/specs" "$SYS_ABI")
+    # Without --install-dir, /usr/bin/gem as root targets the SIP-protected
+    # /System/Library/Frameworks/Ruby.framework gem dir (CSPRMB-14-A:
+    # Gem::FilePermissionError). /Library/Ruby/Gems/<abi> is where the
+    # outdated spec is, and /usr/bin/ruby loads from it.
+    SYS_DIR="$SYS_RUBY_ROOT/Gems/$SYS_ABI"
     if [ "$SYSTEM_RUBY" != "1" ]; then
         log "  SYSTEM_RUBY=0 -- not installing into /Library/Ruby; reported only."
     elif [ "$NO_INSTALL" = "1" ]; then
@@ -659,9 +784,9 @@ if [ "$SYSTEM_VULN" -eq 1 ]; then
         for req in $SYS_REQS; do
             IFS=$OLDIFS
             if [ "$req" = "any" ]; then
-                shown="$SYS_GEM_BIN install $GEM --no-document"
+                shown="$SYS_GEM_BIN install $GEM --no-document --install-dir $SYS_DIR"
             else
-                shown="$SYS_GEM_BIN install $GEM --no-document -v '$req'"
+                shown="$SYS_GEM_BIN install $GEM --no-document --install-dir $SYS_DIR -v '$req'"
             fi
             if [ "$DRY_RUN" = "1" ]; then
                 log "  [DRY_RUN] Would run: $shown"
@@ -669,11 +794,16 @@ if [ "$SYSTEM_VULN" -eq 1 ]; then
             fi
             log "  $shown"
             if [ "$req" = "any" ]; then
-                OUT=$(HOME=/var/root "$SYS_GEM_BIN" install "$GEM" --no-document 2>&1)
+                OUT=$(HOME=/var/root "$SYS_GEM_BIN" install "$GEM" --no-document --install-dir "$SYS_DIR" 2>&1)
             else
-                OUT=$(HOME=/var/root "$SYS_GEM_BIN" install "$GEM" --no-document -v "$req" 2>&1)
+                OUT=$(HOME=/var/root "$SYS_GEM_BIN" install "$GEM" --no-document --install-dir "$SYS_DIR" -v "$req" 2>&1)
             fi
             log "  $OUT"
+            case "$OUT" in
+                *"trusted store"*|*"certificate verify failed"*)
+                    log "  TLS inspection rejected the fetch$( [ -n "$CA_BUNDLE" ] && echo " even with the keychain CA bundle" ). Check that"
+                    log "  the Zscaler root is in /Library/Keychains/System.keychain." ;;
+            esac
         done
         IFS=$OLDIFS
     fi
@@ -684,6 +814,7 @@ fi
 # -----------------------------------------------------------------------
 log ""
 log "[3] Removing vulnerable specs (newest patched copy per Ruby tree is kept)..."
+purge_spec_cache
 collect_specs "$WORK/specs2"
 [ "$THRESH_PER_BRANCH" -eq 1 ] && log "  (per-branch thresholds: a patched spec must match the branch too)"
 
@@ -822,45 +953,43 @@ done < "$WORK/specs2"
 log ""
 log "[4] Final state..."
 REMAIN=0; REMAIN_SYSTEM=0
-for root in $SEARCH_ROOTS; do
-    [ -d "$root" ] || continue
-    find "$root" -name "${GEM}-*.gemspec" -type f 2>/dev/null | sort | while IFS= read -r spec; do
-        base=$(basename "$spec"); ver=$(spec_version "$base")
-        need=$(required_for "$ver")
-        if [ -n "$need" ] && ! version_ge "$ver" "$need"; then
-            if [ "$SOFT_UNFIXABLE" = "1" ]; then
-                why=$(unfixable_reason "$spec")
-                if [ -n "$why" ]; then
-                    log "  OUTDATED          $ver  $spec  (newest $need; $why -- not updatable here)"
-                    echo x >> "$WORK/outdated"
-                    continue
-                fi
+collect_specs "$WORK/specs_final"
+while IFS= read -r spec; do
+    base=$(basename "$spec"); ver=$(spec_version "$base")
+    need=$(required_for "$ver")
+    if [ -n "$need" ] && ! version_ge "$ver" "$need"; then
+        if [ "$SOFT_UNFIXABLE" = "1" ]; then
+            why=$(unfixable_reason "$spec")
+            if [ -n "$why" ]; then
+                log "  OUTDATED          $ver  $spec  (newest $need; $why -- not updatable here)"
+                echo x >> "$WORK/outdated"
+                continue
             fi
-            log "  STILL VULNERABLE  $ver  $spec"
-            echo x >> "$WORK/remain"
-            case "$spec" in */specifications/default/*) echo x >> "$WORK/remain_sys" ;; esac
-            case "$spec" in "$SYS_RUBY_ROOT"/*) echo x >> "$WORK/remain_sys" ;; esac
-            if [ -n "$PORTABLE_CURRENT" ]; then
-                case "$spec" in
-                    *"/portable-ruby/$PORTABLE_CURRENT/"*) echo x >> "$WORK/remain_brewcur" ;;
-                esac
-            fi
-            sc=$(scope_of "$spec")
-            case "$sc" in
-                FORMULA:*)
-                    formula="${sc#FORMULA:}"
-                    keg=$(formula_keg_of "$spec")
-                    cur=$(formula_current_keg "$formula")
-                    if [ -n "$cur" ] && [ "$keg" = "$cur" ]; then
-                        echo x >> "$WORK/remain_sys"
-                    fi
-                    ;;
-            esac
-        else
-            log "  ok                $ver  $spec"
         fi
-    done
-done
+        log "  STILL VULNERABLE  $ver  $spec"
+        echo x >> "$WORK/remain"
+        case "$spec" in */specifications/default/*) echo x >> "$WORK/remain_sys" ;; esac
+        case "$spec" in "$SYS_RUBY_ROOT"/*) echo x >> "$WORK/remain_sys" ;; esac
+        if [ -n "$PORTABLE_CURRENT" ]; then
+            case "$spec" in
+                *"/portable-ruby/$PORTABLE_CURRENT/"*) echo x >> "$WORK/remain_brewcur" ;;
+            esac
+        fi
+        sc=$(scope_of "$spec")
+        case "$sc" in
+            FORMULA:*)
+                formula="${sc#FORMULA:}"
+                keg=$(formula_keg_of "$spec")
+                cur=$(formula_current_keg "$formula")
+                if [ -n "$cur" ] && [ "$keg" = "$cur" ]; then
+                    echo x >> "$WORK/remain_sys"
+                fi
+                ;;
+        esac
+    else
+        log "  ok                $ver  $spec"
+    fi
+done < "$WORK/specs_final"
 [ -f "$WORK/remain" ] && REMAIN=1
 [ -f "$WORK/remain_sys" ] && REMAIN_SYSTEM=1
 [ -f "$WORK/remain_brewcur" ] && REMAIN_SYSTEM=1
@@ -918,6 +1047,19 @@ resolve_and_remediate() {
     esac
     remediate_one
 }
+
+CA_TMP="/tmp/rubygem_ca_$$.pem"
+trap 'rm -f "$CA_TMP"' EXIT
+if build_ca_bundle "$CA_TMP"; then
+    chmod 644 "$CA_TMP"
+    CA_BUNDLE="$CA_TMP"
+    export SSL_CERT_FILE="$CA_BUNDLE"
+    log "CA bundle for gem/curl: $(grep -c 'BEGIN CERTIFICATE' "$CA_BUNDLE") certificates from the System keychains (SSL_CERT_FILE)."
+else
+    rm -f "$CA_TMP"
+    log "WARNING: could not export a CA bundle from the System keychains; gem fetches"
+    log "         behind Zscaler will fail certificate verification."
+fi
 
 OVERALL=0
 SUMMARY=""
