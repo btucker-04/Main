@@ -15,12 +15,17 @@ For deployment conventions (Endpoint Central / Mosyle), exit-code meanings, and 
 # Windows (`windows/`)
 
 ## Update-VisualStudio.ps1
-Updates every installed Visual Studio instance to the latest build of its channel.
+Updates every Visual Studio 2017+ instance (all editions, including Build Tools: vswhere `-all -prerelease -products *`) to the latest build of its channel, for Nessus 375491 (15.9.84 / 16.11.61 / 17.14.43 / 18.11.2), 344292 (17.14.40) and 338059 (17.14.38). Tenable reports the instance build (`17.14.37301.10`) against a display version (`17.14.38`), so the script compares vswhere's `catalog.productDisplayVersion` with the required version and logs the build beside it. It first reads the version each instance's channel serves today from its channel manifest. On 2026-12-07, 15/release served 15.9.85, 16/release 16.11.63, 17/release 17.14.45 and 18/stable 18.12.1, all at or above the fix. LTSC channels (17.12 tops out at 17.12.22) and stale offline layouts cannot reach 17.14.43.
+
+Steps: update the VS Installer with the channel's bootstrapper (`aka.ms/vs/<n>/<channel>/vs_<edition>.exe --update --quiet --wait`, Microsoft-signed; a staged `vs_*.exe` beside the script or in `C:\` is the fallback). Then run `setup.exe update --installPath <path> --quiet --norestart` per instance, waiting up to 15 min for other installer processes first. 1001/1618 (installer busy) retry after 60s and 120s, and a connectivity failure retries once. An update still running after 90 min is left running, not killed. A fresh vswhere then checks every instance. VS 2015 and older are logged as out of support and never change the exit code. The 32-bit EC agent is relaunched into 64-bit PowerShell.
+
+Exit `0` = every instance at or above its required version (or none installed), `3010` = same, reboot to finish, `2` = an instance is still below: VS was running, the installer stayed busy or is still running, the run budget (240 min) ran out, or its channel cannot reach the fix. `1` = an update failed (including exit 0 with the version unchanged) or the installer is missing. EC success codes `0,3010`. Log: `C:\Logs\CompoSecure\VSUpdate_<timestamp>.log`; the installer's `dd_*.log` files from a failed step are copied to `C:\Logs\CompoSecure\VSUpdate_<timestamp>_ddlogs\`.
 
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
-| `-ForceCloseVS` | switch | off | Close a running `devenv.exe` before updating that instance instead of skipping it. Can lose unsaved work. |
-| `-DryRun` | switch | off | Report the instances found and the intended actions without changing anything. |
+| `-ForceCloseVS` | switch | off | Close a running `devenv.exe` for the instance and pass `--force` so the installer closes other VS processes, instead of deferring it (exit `2`). Unsaved work is lost. |
+| `-MoveToReleaseChannel` | switch | off | When an instance's channel (LTSC, stale layout) cannot reach the required version but the major's release channel can, update it with `--channelUri` set to that channel (e.g. `aka.ms/vs/17/release/channel`). |
+| `-DryRun` | switch | off | Report the instances, channel versions and intended actions without changing anything. |
 
 ## Update-Wsl2.ps1
 Updates WSL to the current release via `wsl --update --web-download`. **No arguments and no minimum version.** A completed update is success. The version `wsl` prints (`Updating ... to version: 2.7.14`) is logged when present. An unreadable Appx version after exit 0 is a warning, not a failure — under SYSTEM that read often comes back empty and must not be treated as `0.0.0`.
