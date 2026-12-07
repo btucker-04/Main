@@ -65,9 +65,12 @@
     Deploy via Endpoint Central (SYSTEM), bare switches only. The 32-bit EC
     agent is relaunched into 64-bit PowerShell. Needs download.visualstudio.
     microsoft.com and aka.ms. Each instance update typically takes 10-60 min.
-    Log: C:\Logs\CompoSecure\VSUpdate_<timestamp>.log; the installer's own
-    dd_*.log files from a failed step are copied to
-    C:\Logs\CompoSecure\VSUpdate_<timestamp>_ddlogs\.
+    Log: C:\Logs\CompoSecure\VSUpdate_<timestamp>.log. The bootstrapper's and
+    setup.exe's own stdout/stderr (hundreds of Preparing / not applicable /
+    telemetry lines) go to VSUpdate_<timestamp>_installer-output.log, not the
+    console; a nonzero exit, or exit 0 with the version unchanged, prints its
+    last 20 error/warning lines and that path. The installer's dd_*.log files
+    from a failed step are copied to VSUpdate_<timestamp>_ddlogs\.
     Exit: 0 = every instance at or above its required version (or none
           installed); 3010 = same, a reboot finishes it; 2 = an instance is
           still below: VS was running, the installer stayed busy or is still
@@ -321,6 +324,23 @@ function Get-VsVerdict {
     return 'Below'
 }
 
+function Test-VsProblemLine {
+    # Counters such as errors: 0 are not problems.
+    param([string]$Line)
+    return ($Line -match '(?i)\b(error|errors|warn|warning|fail|failed|failure|exception|denied|blocked|cannot|unable)\b' -and
+            $Line -notmatch '(?i)\b(errors?|warnings?|failures?)\s*[:=]\s*0\b')
+}
+
+function Select-VsProblemLines {
+    # Child output -> its last $Max error/warning lines. No match -> the last
+    # 5 lines, so a failure never prints nothing.
+    param([string[]]$Lines, [int]$Max = 20)
+    $all = @($Lines | Where-Object { $_ -and $_.Trim() } | ForEach-Object { $_.TrimEnd() })
+    $hits = @($all | Where-Object { Test-VsProblemLine -Line $_ })
+    if ($hits.Count -gt 0) { return @($hits | Select-Object -Last $Max) }
+    return @($all | Select-Object -Last 5)
+}
+
 function Get-VsOutcome {
     # Items: Display (after), Fixed, Result ('' | Reboot | Failed | InUse |
     # Busy | Running | NotRun), RebootRequired.
@@ -351,6 +371,7 @@ $Stamp    = Get-Date -Format 'yyyyMMdd_HHmmss'
 $LogDir   = 'C:\Logs\CompoSecure'
 $LogFile  = $LogDir + '\VSUpdate_' + $Stamp + '.log'
 $DdLogDir = $LogDir + '\VSUpdate_' + $Stamp + '_ddlogs'
+$ChildLog = $LogDir + '\VSUpdate_' + $Stamp + '_installer-output.log'
 $WorkDir  = $env:ProgramData + '\CompoSecure\VisualStudio'
 $InstallerDir = ${env:ProgramFiles(x86)} + '\Microsoft Visual Studio\Installer'
 $VsWhere  = $InstallerDir + '\vswhere.exe'
@@ -425,24 +446,48 @@ function Wait-VsInstallerIdle {
     }
 }
 
+function Write-VsChildDigest {
+    param([string[]]$Lines, [string]$Why)
+    $pick = @(Select-VsProblemLines -Lines $Lines -Max 20)
+    $kind = $(if (@($pick | Where-Object { Test-VsProblemLine -Line $_ }).Count -gt 0) { ' error/warning line(s)' } else { ' line(s) (none matched error/warning)' })
+    Write-Log ('    ' + $Why + '; last ' + $pick.Count + $kind + ' of its output:') -Level WARN
+    foreach ($l in $pick) { Write-Log ('      | ' + $l) -Level WARN }
+    Write-Log ('    Full output: ' + $ChildLog) -Level WARN
+}
+
 function Invoke-Bounded {
     # Code = exit code or $null; TimedOut = still running at the limit. The
     # process is left running: killing VS setup mid-update breaks the instance.
-    param([string]$Path, [string]$Arguments, [int]$TimeoutMinutes)
+    # Child stdout/stderr go to $ChildLog, not the console (the bootstrapper
+    # and engine print hundreds of progress lines). Start-Process cannot send
+    # both streams to one file, so each lands in a temp file first.
+    param([string]$Path, [string]$Arguments, [int]$TimeoutMinutes, [string]$Label)
     Write-Log ('    Running: ' + $Path + ' ' + $Arguments)
+    $base = $LogDir + '\VSUpdate_' + $Stamp + '_' + $Label + '_' + (Get-Date -Format 'HHmmss')
+    $outFile = $base + '.stdout.tmp'
+    $errFile = $base + '.stderr.tmp'
     try {
-        $p = Start-Process -FilePath $Path -ArgumentList $Arguments -NoNewWindow -PassThru
+        $p = Start-Process -FilePath $Path -ArgumentList $Arguments -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
     } catch {
         Write-Log ('    Could not start: ' + $_.Exception.Message) -Level ERROR
-        return [pscustomobject]@{ Code = $null; TimedOut = $false; Pid = 0; Error = $_.Exception.Message }
+        return [pscustomobject]@{ Code = $null; TimedOut = $false; Pid = 0; Error = $_.Exception.Message; Lines = @() }
     }
     $null = $p.Handle
     if (-not $p.WaitForExit($TimeoutMinutes * 60 * 1000)) {
-        return [pscustomobject]@{ Code = $null; TimedOut = $true; Pid = $p.Id; Error = '' }
+        Write-Log ('    Its output is still being written to ' + $outFile + ' / ' + $errFile) -Level WARN
+        return [pscustomobject]@{ Code = $null; TimedOut = $true; Pid = $p.Id; Error = ''; Lines = @() }
     }
     $p.WaitForExit()
     $code = $(if ($null -eq $p.ExitCode -or ('' + $p.ExitCode) -eq '') { $null } else { [int]$p.ExitCode })
-    return [pscustomobject]@{ Code = $code; TimedOut = $false; Pid = $p.Id; Error = '' }
+    $lines = @()
+    foreach ($f in @($outFile, $errFile)) {
+        if (Test-Path -LiteralPath $f) { $lines += @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue) }
+    }
+    $block = @('===== ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $Label + ': ' + $Path + ' ' + $Arguments) + $lines + @('===== exit ' + $code, '')
+    Add-Content -LiteralPath $ChildLog -Value $block -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    if ($code -ne 0) { Write-VsChildDigest -Lines $lines -Why ($Label + ' exited ' + $(if ($null -eq $code) { 'with no code' } else { '' + $code })) }
+    return [pscustomobject]@{ Code = $code; TimedOut = $false; Pid = $p.Id; Error = ''; Lines = $lines }
 }
 
 function Save-VsSetupLogs {
@@ -569,7 +614,7 @@ try { $found = @(Get-VsInstances) } catch {
 }
 $items = @()
 foreach ($inst in $found) {
-    $items += [pscustomobject]@{ Before = $inst; After = $inst; ChannelTop = $null; ReleaseTop = $null; Action = ''; ChannelArg = ''; Result = ''; Reason = '' }
+    $items += [pscustomobject]@{ Before = $inst; After = $inst; ChannelTop = $null; ReleaseTop = $null; Action = ''; ChannelArg = ''; Result = ''; Reason = ''; Output = @() }
 }
 $legacy = @(Select-VsLegacy -Text (Invoke-VsWhere -Arguments @('-legacy', '-format', 'json')))
 foreach ($l in $legacy) {
@@ -635,7 +680,7 @@ if ($todo.Count -eq 0) {
     } elseif (Wait-VsInstallerIdle -Minutes $InstallerIdleWaitMinutes) {
         $was = Get-FileVersionText -Path $SetupExe
         $started = Get-Date
-        $r = Invoke-Bounded -Path $boot -Arguments '--update --quiet --wait' -TimeoutMinutes $InstallerUpdateTimeoutMinutes
+        $r = Invoke-Bounded -Path $boot -Arguments '--update --quiet --wait' -TimeoutMinutes $InstallerUpdateTimeoutMinutes -Label 'bootstrapper'
         if ($r.Error) {
             Write-Log '  Installer self-update did not start; continuing with the installed installer.' -Level WARN
         } elseif ($r.TimedOut) {
@@ -693,7 +738,8 @@ foreach ($it in $items) {
             break
         }
         $started = Get-Date
-        $r = Invoke-Bounded -Path $SetupExe -Arguments $updArgs -TimeoutMinutes $InstanceTimeoutMinutes
+        $r = Invoke-Bounded -Path $SetupExe -Arguments $updArgs -TimeoutMinutes $InstanceTimeoutMinutes -Label 'setup'
+        $it.Output = $r.Lines
         $mins = [math]::Round(((Get-Date) - $started).TotalMinutes, 1)
         if ($r.Error) {
             $it.Result = 'Failed'; $it.Reason = 'setup.exe could not start: ' + $r.Error
@@ -745,6 +791,7 @@ foreach ($it in $items) {
     if ($a) { $it.After = $a }
     $b = $it.Before; $af = $it.After
     $verdict = Get-VsVerdict -Display $af.Display -Fixed $af.Fixed
+    $falseSuccess = (($it.Action -eq 'Update' -or $it.Action -eq 'MoveChannel') -and $it.Result -eq '' -and $verdict -eq 'Below')
     if (($it.Action -eq 'Update' -or $it.Action -eq 'MoveChannel') -and ($it.Result -eq '' -or $it.Result -eq 'Unknown' -or $it.Result -eq 'Reboot') -and $verdict -eq 'Below') {
         $it.Result = 'Failed'; $it.Reason = 'the installer reported success but the version is still ' + $af.DisplayText
     }
@@ -753,6 +800,7 @@ foreach ($it in $items) {
     Write-VsInstance -Inst $af -Prefix '  '
     Write-Log ('    Before ' + $b.DisplayText + ' (build ' + $b.BuildText + ') -> after ' + $af.DisplayText + ' (build ' + $af.BuildText + '): ' + $verdict) -Level $(if ($verdict -eq 'Below') { 'WARN' } else { 'INFO' })
     if ($verdict -eq 'Below' -and $it.Reason) { Write-Log ('    Still flagged because ' + $it.Reason) -Level WARN }
+    if ($falseSuccess) { Write-VsChildDigest -Lines $it.Output -Why 'setup.exe exited 0 but the version did not move' }
 }
 
 $outcomeItems = @($items | ForEach-Object { [pscustomobject]@{ Display = $_.After.Display; Fixed = $_.After.Fixed; Result = $_.Result; RebootRequired = $_.After.IsRebootRequired } })
@@ -766,5 +814,6 @@ foreach ($it in $items) {
 foreach ($l in $legacy) { Write-Log (' ' + $l.Name + ': out of support, not updated') }
 Write-Log (' ' + $o.Summary) -Level $(if ($o.Exit -eq 0) { 'INFO' } elseif ($o.Exit -eq 1) { 'ERROR' } else { 'WARN' })
 if ($o.Exit -eq 0 -or $o.Exit -eq 3010) { Write-Log ' Re-run a Nessus scan to confirm plugins 375491 / 344292 / 338059 clear.' }
+if (Test-Path -LiteralPath $ChildLog) { Write-Log (' Installer output: ' + $ChildLog) }
 Write-Log '=============================================='
 exit $o.Exit
