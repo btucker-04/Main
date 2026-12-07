@@ -205,6 +205,35 @@ Assert-Eq (Get-VsOutcome -Items @((Item '17.14.45' '17.14.43' 'Failed'))).Exit 0
 Assert-Eq (Get-VsOutcome -Items @((Item '19.0.1' '' 'Failed'))).Exit 1 'failure on a major without a floor still fails'
 Assert-Eq (Get-VsOutcome -Items @((Item '19.0.1' ''))).Exit 0 'unknown major, no failure -> 0'
 
+# --- Child output digest (CSPC-100 run, 2026-12-07) ---------------------------
+# The bootstrapper printed ~90 Preparing lines; setup.exe echoed its engine log.
+$noise = @()
+foreach ($n in 1..90) { $noise += ('Preparing: C:\ProgramData\Microsoft\VisualStudio\Packages\_bootstrapper\vs_setup_bootstrapper\help' + $n + '.html') }
+$noise += 'Package Microsoft.VisualStudio.Component.Foo,version=18.12.1 is not applicable'
+$noise += 'Telemetry property VS.Setup.Errors: 0'
+$noise += 'Download of https://download.visualstudio.microsoft.com/x.vsix succeeded'
+$noise += '   '
+Assert-Eq @(Select-VsProblemLines -Lines $noise).Count 5 'success output with no problems -> last 5 lines only'
+$bad = $noise + @('Warning: Package Microsoft.Net.4.8 failed to verify signature', 'Error 0x80131500: Operation failed. Unable to connect to the remote server', 'Exit code 1')
+$pick = @(Select-VsProblemLines -Lines $bad)
+Assert-True ($pick -notcontains 'Telemetry property VS.Setup.Errors: 0') 'a zero error counter is not a problem line'
+Assert-Eq $pick.Count 2 'failure: only the error/warning lines'
+Assert-Eq $pick[1] 'Error 0x80131500: Operation failed. Unable to connect to the remote server' 'newest problem line last'
+$many = @(); foreach ($n in 1..50) { $many += ('Error: step ' + $n) }
+$pick = @(Select-VsProblemLines -Lines $many -Max 20)
+Assert-Eq $pick.Count 20 'capped at 20'
+Assert-Eq $pick[19] 'Error: step 50' 'keeps the last 20'
+Assert-Eq @(Select-VsProblemLines -Lines @()).Count 0 'no output -> nothing'
+Assert-True (-not (Test-VsDigestNeeded -Code 0)) 'exit 0: no digest'
+Assert-True (-not (Test-VsDigestNeeded -Code 3010)) 'exit 3010 is success: no digest'
+Assert-True (-not (Test-VsDigestNeeded -Code 1641)) 'exit 1641 is success: no digest'
+Assert-True (Test-VsDigestNeeded -Code 5007) 'exit 5007: digest'
+Assert-True (Test-VsDigestNeeded -Code 1001) 'exit 1001: digest'
+Assert-True (Test-VsDigestNeeded -Code $null) 'no exit code: digest'
+Assert-True (Test-VsProblemLine -Line 'Error 0x80131500: Operation failed.') 'error line is a problem'
+Assert-True (-not (Test-VsProblemLine -Line 'Package Microsoft.VisualStudio.Component.Foo is not applicable')) 'not applicable is noise'
+Assert-Eq @(Select-VsProblemLines -Lines @('Preparing: errorlist.dll')).Count 1 'error inside a file name is not a word match, falls back to tail'
+
 # --- Relaunch ------------------------------------------------------------------
 Assert-True (Test-Needs64BitRelaunch -Is64BitOS $true -Is64BitProcess $false) '32-bit EC agent relaunches'
 Assert-True (-not (Test-Needs64BitRelaunch -Is64BitOS $true -Is64BitProcess $true)) '64-bit does not'
