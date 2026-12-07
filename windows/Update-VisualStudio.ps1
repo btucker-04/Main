@@ -68,7 +68,7 @@
     Log: C:\Logs\CompoSecure\VSUpdate_<timestamp>.log. The bootstrapper's and
     setup.exe's own stdout/stderr (hundreds of Preparing / not applicable /
     telemetry lines) go to VSUpdate_<timestamp>_installer-output.log, not the
-    console; a nonzero exit, or exit 0 with the version unchanged, prints its
+    console; a failed exit (not 0, 3010, 1641), or exit 0 with the version unchanged, prints its
     last 20 error/warning lines and that path. The installer's dd_*.log files
     from a failed step are copied to VSUpdate_<timestamp>_ddlogs\.
     Exit: 0 = every instance at or above its required version (or none
@@ -331,6 +331,13 @@ function Test-VsProblemLine {
             $Line -notmatch '(?i)\b(errors?|warnings?|failures?)\s*[:=]\s*0\b')
 }
 
+function Test-VsDigestNeeded {
+    # 3010 / 1641 are successes (reboot pending), not failures to explain.
+    param($Code)
+    $class = (Get-VsExitInfo -Code $Code).Class
+    return ($class -ne 'Success' -and $class -ne 'Reboot')
+}
+
 function Select-VsProblemLines {
     # Child output -> its last $Max error/warning lines. No match -> the last
     # 5 lines, so a failure never prints nothing.
@@ -486,7 +493,7 @@ function Invoke-Bounded {
     $block = @('===== ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $Label + ': ' + $Path + ' ' + $Arguments) + $lines + @('===== exit ' + $code, '')
     Add-Content -LiteralPath $ChildLog -Value $block -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
-    if ($code -ne 0) { Write-VsChildDigest -Lines $lines -Why ($Label + ' exited ' + $(if ($null -eq $code) { 'with no code' } else { '' + $code })) }
+    if (Test-VsDigestNeeded -Code $code) { Write-VsChildDigest -Lines $lines -Why ($Label + ' exited ' + $(if ($null -eq $code) { 'with no code' } else { '' + $code })) }
     return [pscustomobject]@{ Code = $code; TimedOut = $false; Pid = $p.Id; Error = ''; Lines = $lines }
 }
 
