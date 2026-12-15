@@ -645,6 +645,22 @@ Examples (terminal): `./remediate-ruby-gem.sh` (all defaults) · `./remediate-ru
 
 Cleanup is gated on a patched sibling in the **same Ruby tree and ABI** (`gem install` writes only to the current Ruby). A Homebrew gem dir whose ABI no longer has any `Cellar/ruby*` keg (e.g. `lib/ruby/gems/3.3.0` left behind after ruby moved to 4.0) is logged `ORPHAN` and its vulnerable spec removed: nothing can load it and no patched sibling can ever appear there (ARMB-09). A gem dir whose interpreter still exists is left alone (`KEEP`).
 
+## remediate-python-certifi.sh
+CVE-2026-144304 (certifi / pip trusting the emSign ECC Root CA - G3 hierarchy). Changes no Python. Builds a CA bundle from the System keychains without the distrusted roots (keeping the Zscaler root) and sets `[global] cert` in the site-wide `pip.conf`, which replaces pip's vendored certifi for pip before 24.2 and on Python below 3.10 (Apple's CLT / Xcode Python 3.9 with pip 21.2.4). Then reports, without changing, environments the config cannot cover. A stock Mosyle paste needs no edits.
+
+| Environment | CONFIG default | Description |
+|-------------|----------------|-------------|
+| `DRY_RUN` | `CFG_DRY_RUN="0"` | `1` = show the bundle size and the new `pip.conf`, write nothing (exit 2). |
+| `UNDO` | `CFG_UNDO="0"` | `1` = remove the `cert` line this script wrote (other keys and any other cert are kept) and delete the bundle. |
+| `PIP_CONF` | `CFG_PIP_CONF="/Library/Application Support/pip/pip.conf"` | Site-wide pip config. Other settings are kept; a changed file is backed up as `pip.conf.bak.<timestamp>`. |
+| `BUNDLE` | `CFG_BUNDLE="/Library/Application Support/CompoSecure/pip-ca-bundle.pem"` | CA bundle written (mode 644). |
+| `DISTRUST_CNS` | `CFG_DISTRUST_CNS="emSign ECC Root CA - G3;AAA Certificate Services"` | Root CNs left out, `;`-separated. Drop `AAA Certificate Services` if an internal index chains to it. |
+| `FIXED_PIP` | `CFG_FIXED_PIP="26.2.2"` | pip at or above this is reported `ok`. |
+| `FIXED_CERTIFI` | `CFG_FIXED_CERTIFI="2026.10.19"` | Standalone certifi at or above this is reported `ok` (2026.10.18 also removed the unaffected emSign roots). |
+| `SCAN_TIMEOUT` / `PIP_TIMEOUT` | `300` / `60` | Seconds for the environment scan and for `python3 -m pip config list`. |
+
+Exit: `0` = config and bundle verified and nothing else found · `2` = in place, but an environment needs `pip>=26.2.2` (pip 24.2–26.2.1 on Python 3.10+, where truststore makes `cert` add CAs instead of replacing certifi — e.g. a venv or uv-managed Python), a standalone certifi needs `>=2026.10.19`, a per-user `pip.conf` sets its own `cert`, or no Zscaler root is in the System keychain · `1` = bundle or config not written or not verified (also when fewer than 50 certificates come out of the keychains). Apple's pip 21.2.4 is logged `apple` and stays reported by scanners by version; it needs an exception until Apple ships a fixed CLT / Xcode.
+
 ## update-claude-code.sh
 Updates per-user Claude Code installs under `/Users/*/.local/bin/claude` (plugin 322792 / CVE-2026-54316). Runs `claude update` as each owning user via `sudo -u`, which works even when that user is not logged in. Reads **environment variables**, with an in-script `CONFIG` block for Mosyle.
 
