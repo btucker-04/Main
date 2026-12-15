@@ -103,6 +103,17 @@ cert = /corp.pem"
   u 'certifi 2026.10.18 (removed all emSign) -> upgrade' "$(classify_dist 'certifi|2026.10.18|3.12|0')" 'upgrade-certifi'
   u 'certifi 2026.7.22 -> upgrade' "$(classify_dist 'certifi|2026.7.22|3.12|0')" 'upgrade-certifi'
   u 'unreadable version -> unknown' "$(classify_dist 'pip|21.2.4.dev0|3.9|0')" 'unknown'
+  mkdir -p "$fix/u/env/bin" "$fix/u/brew/bin" "$fix/u/brew/opt/python@3.11"
+  : > "$fix/u/env/bin/python3.12"; chmod +x "$fix/u/env/bin/python3.12"
+  : > "$fix/u/brew/bin/python3.12"; chmod +x "$fix/u/brew/bin/python3.12"
+  u 'env python: versioned interpreter' "$(env_python "$fix/u/env" 3.12)" "$fix/u/env/bin/python3.12"
+  u 'env python: no version -> python3' "$(env_python "$fix/u/env" '')" "$fix/u/env/bin/python3"
+  export BREW_PREFIXES="/nowhere $fix/u/brew"
+  u 'brew site-packages without its Python -> orphan' "$(brew_orphan "$fix/u/brew/lib/python3.13/site-packages/pip-25.0.dist-info" 3.13 && echo y || echo n)" 'y'
+  u 'brew site-packages with bin/python3.12 -> live' "$(brew_orphan "$fix/u/brew/lib/python3.12/site-packages/pip-25.0.dist-info" 3.12 && echo y || echo n)" 'n'
+  u 'brew site-packages with opt/python@3.11 -> live' "$(brew_orphan "$fix/u/brew/lib/python3.11/site-packages/pip-25.0.dist-info" 3.11 && echo y || echo n)" 'n'
+  u 'Cellar path is never an orphan' "$(brew_orphan "$fix/u/brew/Cellar/python@3.13/3.13.1/lib/python3.13/site-packages/pip-25.0.dist-info" 3.13 && echo y || echo n)" 'n'
+  u 'venv is never an orphan' "$(brew_orphan "/Users/u/myenv/lib/python3.13/site-packages/pip-25.0.dist-info" 3.13 && echo y || echo n)" 'n'
   u 'env root' "$(env_root /Users/u/proj/.venv/lib/python3.12/site-packages/pip-26.0.dist-info)" '/Users/u/proj/.venv'
   exit $ufail
 ) || fail=1
@@ -172,7 +183,20 @@ check_grep 'site cert still written' '^cert = ' "$R/conf/pip.conf"
 make_fixture
 mkdir -p "$R/Users/ddecamp/app/venv/lib/python3.11/site-packages/certifi-2026.7.22.dist-info"
 check 'certifi 2026.7.22 -> 2' "$(run env)" '2'
-check_grep 'certifi upgrade named' 'certifi 2026.7.22 in .*app/venv needs 2026.10.19' "$R/out.txt"
+check_grep 'certifi upgrade named with its Python' 'certifi 2026.7.22 \(Python 3.11\) in .*app/venv/lib/python3.11/site-packages needs 2026.10.19' "$R/out.txt"
+
+# CSMB-010: two pip 25.0 copies in Homebrew's lib/pythonX.Y -- one whose
+# Python is still installed, one left behind by an uninstalled python@3.13.
+make_fixture
+mkdir -p "$R/opt/homebrew/bin" "$R/opt/homebrew/lib/python3.12/site-packages/pip-25.0.dist-info" \
+         "$R/opt/homebrew/lib/python3.13/site-packages/pip-25.0.dist-info" \
+         "$R/opt/homebrew/Cellar/python@3.12/3.12.16/lib/python3.12/site-packages/pip-26.2.2.dist-info"
+: > "$R/opt/homebrew/bin/python3.12"; chmod +x "$R/opt/homebrew/bin/python3.12"
+check 'Homebrew stale pips -> 2' "$(run env SCAN_ROOTS="$R/Users $R/Library $R/opt" BREW_PREFIXES="$R/opt/homebrew")" '2'
+check_grep 'live Homebrew Python: upgrade with its interpreter' "UPGRADE +pip 25.0 +\(Python 3.12\) +$R/opt/homebrew/lib/python3.12/site-packages -> run $R/opt/homebrew/bin/python3.12 -m pip install --upgrade --break-system-packages 'pip>=26.2.2'" "$R/out.txt"
+check_grep 'uninstalled Homebrew Python: orphan' "ORPHAN +pip 25.0 +\(Python 3.13\) .*rm -rf '$R/opt/homebrew/lib/python3.13'" "$R/out.txt"
+check_nogrep 'orphan not listed as an upgrade' 'UPGRADE.*python3.13' "$R/out.txt"
+check_grep 'Cellar pip ok with version' "ok +pip 26.2.2 +\(Python 3.12\) +$R/opt/homebrew/Cellar" "$R/out.txt"
 
 # Caches are not environments.
 make_fixture
