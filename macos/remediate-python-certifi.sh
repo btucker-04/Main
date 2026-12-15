@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-# remediate-python-certifi.sh  (v2)
+# remediate-python-certifi.sh  (v3)
 # Remediates : CVE-2026-144304 (GHSA-6q48-6c7w-9gw2). certifi before 2026.10.18,
 #              and every pip that vendors it (fixed in pip 26.2.2), trusts the
 #              emSign ECC Root CA - G3 hierarchy, whose eMudhra intermediates
@@ -34,6 +34,10 @@
 #      * a Homebrew <prefix>/lib/pythonX.Y/site-packages left behind after
 #        python@X.Y was uninstalled (ORPHAN): nothing can run it, so the fix
 #        is deleting the folder, not upgrading.
+#      * a leftover pip-/certifi-*.dist-info next to a newer one in the same
+#        site-packages (STALE): the installed code is the newer version, but
+#        scanners read the old record and pip upgrades never remove it, so
+#        the fix is deleting that .dist-info folder.
 #   Each environment is logged with its Python version and site-packages
 #   path, and UPGRADE lines name that environment's interpreter.
 #   Apple's pip 21.2.4 is still reported by scanners by version after this;
@@ -251,6 +255,22 @@ brew_orphan() {
     return 1
 }
 
+# __version__ from <site-packages $1>/<package $2>/__init__.py, or nothing.
+module_version() {
+    [ -f "$1/$2/__init__.py" ] || return 0
+    sed -n "s/^__version__ *= *[\"']\([^\"']*\)[\"'].*/\1/p" "$1/$2/__init__.py" | head -n 1
+}
+
+# True when dist-info $1 (package $2, version $3) is a leftover record: the
+# code installed next to it reports a different version, and that version
+# has its own dist-info in the same site-packages. Scanners read the
+# leftover's METADATA; pip upgrades only touch the live record.
+stale_dist() {
+    sd_site=$(dirname "$1")
+    sd_mv=$(module_version "$sd_site" "$2")
+    [ -n "$sd_mv" ] && [ "$sd_mv" != "$3" ] && [ -d "$sd_site/$2-$sd_mv.dist-info" ]
+}
+
 descendants() (
     for d_child in $(pgrep -P "$1" 2>/dev/null); do
         descendants "$d_child"
@@ -466,6 +486,10 @@ while IFS= read -r dist; do
             if brew_orphan "$dist" "$pyver"; then verdict=orphan; fi ;;
     esac
     case "$verdict" in
+        upgrade-pip|upgrade-certifi|covered)
+            if stale_dist "$dist" "$name" "$ver"; then verdict=stale; fi ;;
+    esac
+    case "$verdict" in
         upgrade-pip)     want="pip>=$FIXED_PIP" ;;
         upgrade-certifi) want="certifi>=$FIXED_CERTIFI" ;;
         *)               want="" ;;
@@ -477,6 +501,9 @@ while IFS= read -r dist; do
                  n_apple=$((n_apple + 1)) ;;
         orphan)  log "  ORPHAN    $name $ver  ($pyl)  $sitep -- no Python $pyver is installed at $envd; nothing can load it. Remove the folder: rm -rf '$(dirname "$sitep")'"
                  add_issue "$name $ver in $sitep is left over from an uninstalled Python $pyver; delete $(dirname "$sitep")" ;;
+        stale)   live=$(module_version "$sitep" "$name")
+                 log "  STALE     $name $ver  ($pyl)  $sitep -- leftover record; the installed $name is $live. Remove it: rm -rf '$dist'"
+                 add_issue "$name $ver record in $sitep is a leftover (installed: $live); delete $dist" ;;
         upgrade-pip|upgrade-certifi)
                  envpy=$(env_python "$envd" "$pyver")
                  extra=""

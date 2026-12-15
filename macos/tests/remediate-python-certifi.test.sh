@@ -114,6 +114,17 @@ cert = /corp.pem"
   u 'brew site-packages with opt/python@3.11 -> live' "$(brew_orphan "$fix/u/brew/lib/python3.11/site-packages/pip-25.0.dist-info" 3.11 && echo y || echo n)" 'n'
   u 'Cellar path is never an orphan' "$(brew_orphan "$fix/u/brew/Cellar/python@3.13/3.13.1/lib/python3.13/site-packages/pip-25.0.dist-info" 3.13 && echo y || echo n)" 'n'
   u 'venv is never an orphan' "$(brew_orphan "/Users/u/myenv/lib/python3.13/site-packages/pip-25.0.dist-info" 3.13 && echo y || echo n)" 'n'
+  mkdir -p "$fix/s/pip-24.0.dist-info" "$fix/s/pip-26.2.2.dist-info" "$fix/s/pip" "$fix/s/certifi-2024.2.2.dist-info" "$fix/s/certifi"
+  printf '__version__ = "26.2.2"\n' > "$fix/s/pip/__init__.py"
+  printf "__version__ = '2024.2.2'\n" > "$fix/s/certifi/__init__.py"
+  u 'module version, double quotes' "$(module_version "$fix/s" pip)" '26.2.2'
+  u 'module version, single quotes' "$(module_version "$fix/s" certifi)" '2024.2.2'
+  u 'module version, no package' "$(module_version "$fix/s" nope)" ''
+  u 'old pip record next to the live one -> stale' "$(stale_dist "$fix/s/pip-24.0.dist-info" pip 24.0 && echo y || echo n)" 'y'
+  u 'live pip record -> not stale' "$(stale_dist "$fix/s/pip-26.2.2.dist-info" pip 26.2.2 && echo y || echo n)" 'n'
+  u 'lone old certifi matching its code -> not stale' "$(stale_dist "$fix/s/certifi-2024.2.2.dist-info" certifi 2024.2.2 && echo y || echo n)" 'n'
+  rm -f "$fix/s/pip/__init__.py"
+  u 'unreadable code version -> not stale' "$(stale_dist "$fix/s/pip-24.0.dist-info" pip 24.0 && echo y || echo n)" 'n'
   u 'env root' "$(env_root /Users/u/proj/.venv/lib/python3.12/site-packages/pip-26.0.dist-info)" '/Users/u/proj/.venv'
   exit $ufail
 ) || fail=1
@@ -237,6 +248,26 @@ check 'undo -> 0' "$(run env UNDO=1)" '0'
 check_nogrep 'undo removed our cert' '^cert = ' "$R/conf/pip.conf"
 check_grep 'undo kept timeout' '^timeout = 60$' "$R/conf/pip.conf"
 check 'undo removed the bundle' "$([ -e "$R/conf/ca/pip-ca-bundle.pem" ] && echo present || echo gone)" 'gone'
+
+# CSMB-017: Homebrew python3.13 site-packages holds pip-24.3.1.dist-info
+# left behind next to the live pip 26.2.2, and python3.12 a covered pip 24.0
+# record next to 26.2.2; a real old certifi stays an UPGRADE.
+make_fixture
+H="$R/opt/homebrew"
+mkdir -p "$H/bin" "$H/lib/python3.13/site-packages/pip-24.3.1.dist-info" "$H/lib/python3.13/site-packages/pip-26.2.2.dist-info" \
+         "$H/lib/python3.13/site-packages/pip" "$H/lib/python3.12/site-packages/pip-24.0.dist-info" \
+         "$H/lib/python3.12/site-packages/pip-26.2.2.dist-info" "$H/lib/python3.12/site-packages/pip" \
+         "$H/lib/python3.12/site-packages/certifi-2024.2.2.dist-info" "$H/lib/python3.12/site-packages/certifi"
+printf '__version__ = "26.2.2"\n' > "$H/lib/python3.13/site-packages/pip/__init__.py"
+printf '__version__ = "26.2.2"\n' > "$H/lib/python3.12/site-packages/pip/__init__.py"
+printf '__version__ = "2024.02.02"\n' > "$H/lib/python3.12/site-packages/certifi/__init__.py"
+: > "$H/bin/python3.12"; : > "$H/bin/python3.13"; chmod +x "$H/bin/python3.12" "$H/bin/python3.13"
+check 'stale records -> 2' "$(run env SCAN_ROOTS="$R/Users $R/Library $R/opt" BREW_PREFIXES="$H")" '2'
+check_grep 'pip 24.3.1 record is STALE' "STALE +pip 24.3.1 +\(Python 3.13\) .*installed pip is 26.2.2. Remove it: rm -rf '$H/lib/python3.13/site-packages/pip-24.3.1.dist-info'" "$R/out.txt"
+check_grep 'covered pip 24.0 record is STALE' "STALE +pip 24.0 +\(Python 3.12\)" "$R/out.txt"
+check_nogrep 'stale pip not an UPGRADE' 'UPGRADE +pip' "$R/out.txt"
+check_grep 'old certifi without a sibling record stays UPGRADE' "UPGRADE +certifi 2024.2.2 +\(Python 3.12\)" "$R/out.txt"
+check_grep 'stale record in RESULT' 'pip 24.3.1 record in .* is a leftover \(installed: 26.2.2\)' "$R/out.txt"
 
 if [ "$fail" != 0 ]; then echo; echo 'Some tests FAILED'; exit 1; fi
 echo; echo 'All tests passed'
