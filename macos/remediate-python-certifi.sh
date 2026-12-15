@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-# remediate-python-certifi.sh  (v1)
+# remediate-python-certifi.sh  (v2)
 # Remediates : CVE-2026-144304 (GHSA-6q48-6c7w-9gw2). certifi before 2026.10.18,
 #              and every pip that vendors it (fixed in pip 26.2.2), trusts the
 #              emSign ECC Root CA - G3 hierarchy, whose eMudhra intermediates
@@ -31,13 +31,18 @@
 #      * a standalone certifi below 2026.10.19 (used by requests, httpx ...):
 #        upgrade certifi in that environment.
 #      * a per-user pip.conf whose own cert setting overrides the site one.
+#      * a Homebrew <prefix>/lib/pythonX.Y/site-packages left behind after
+#        python@X.Y was uninstalled (ORPHAN): nothing can run it, so the fix
+#        is deleting the folder, not upgrading.
+#   Each environment is logged with its Python version and site-packages
+#   path, and UPGRADE lines name that environment's interpreter.
 #   Apple's pip 21.2.4 is still reported by scanners by version after this;
 #   it needs a documented exception until Apple ships a fixed CLT / Xcode.
 #
 # CONFIG -- Mosyle passes no environment variables. Edit the block below
 # before paste, or pass the same names from a terminal (DRY_RUN=1 ...).
-# LOG_DIR, USERS_DIR, SCAN_ROOTS, KEYCHAINS, PYTHON_CANDIDATES may be set for
-# tests.
+# LOG_DIR, USERS_DIR, SCAN_ROOTS, KEYCHAINS, PYTHON_CANDIDATES, BREW_PREFIXES
+# may be set for tests.
 #
 # Exit: 0 = pip config and bundle in place and verified; nothing else found
 #       2 = in place, but an environment needs a pip / certifi upgrade, or a
@@ -88,6 +93,7 @@ KEYCHAINS="${KEYCHAINS:-/Library/Keychains/System.keychain /System/Library/Keych
 PYTHON_CANDIDATES="${PYTHON_CANDIDATES:-/Library/Developer/CommandLineTools/usr/bin/python3}"
 SECURITY_BIN="${SECURITY_BIN:-/usr/bin/security}"
 OPENSSL_BIN="${OPENSSL_BIN:-/usr/bin/openssl}"
+BREW_PREFIXES="${BREW_PREFIXES:-/opt/homebrew /usr/local}"
 # pip turned on truststore by default in 24.2 (Python 3.10+); from then on a
 # cert setting adds CAs instead of replacing the vendored certifi.
 TRUSTSTORE_PIP="24.2"
@@ -218,8 +224,32 @@ classify_dist() {
     esac
 }
 
-# Environment root for a site-packages dist-info path (for the log).
+# Environment root for a site-packages dist-info path.
 env_root() { echo "$1" | sed 's#/lib/python[0-9.]*/site-packages/.*##'; }
+
+# Interpreter for an environment root $1 and Python version $2.
+env_python() {
+    if [ -n "$2" ] && [ -x "$1/bin/python$2" ]; then echo "$1/bin/python$2"
+    elif [ -x "$1/bin/python3" ] || [ -z "$2" ]; then echo "$1/bin/python3"
+    else echo "$1/bin/python$2"
+    fi
+}
+
+# True when dist-info $1 (Python $2) sits in <prefix>/lib/pythonX.Y/site-packages
+# for a prefix in $BREW_PREFIXES and nothing at that prefix can run Python X.Y
+# any more (python@X.Y uninstalled; the folder is left behind).
+brew_orphan() {
+    [ -n "$2" ] || return 1
+    for bo_p in $BREW_PREFIXES; do
+        case "$1" in
+            "$bo_p/lib/python$2/site-packages/"*)
+                [ -x "$bo_p/bin/python$2" ] && return 1
+                [ -e "$bo_p/opt/python@$2" ] && return 1
+                return 0 ;;
+        esac
+    done
+    return 1
+}
 
 descendants() (
     for d_child in $(pgrep -P "$1" 2>/dev/null); do
@@ -427,19 +457,36 @@ while IFS= read -r dist; do
     case "$dist" in */*.dist-info) ;; *) continue ;; esac
     fields=$(dist_info_fields "$dist")
     verdict=$(classify_dist "$fields")
-    name=${fields%%|*}; rest=${fields#*|}; ver=${rest%%|*}
+    name=${fields%%|*}; rest=${fields#*|}; ver=${rest%%|*}; rest=${rest#*|}; pyver=${rest%%|*}
     envd=$(env_root "$dist")
+    sitep=$(dirname "$dist")
+    pyl="Python ${pyver:-?}"
     case "$verdict" in
-        fixed)   log "  ok        $name $ver  $envd" ;;
-        covered) log "  covered   $name $ver  $envd (the site cert replaces its certifi)" ;;
-        apple)   log "  apple     $name $ver  $envd (Apple-signed; covered by the site cert, still reported by scanners)"
+        upgrade-pip|upgrade-certifi)
+            if brew_orphan "$dist" "$pyver"; then verdict=orphan; fi ;;
+    esac
+    case "$verdict" in
+        upgrade-pip)     want="pip>=$FIXED_PIP" ;;
+        upgrade-certifi) want="certifi>=$FIXED_CERTIFI" ;;
+        *)               want="" ;;
+    esac
+    case "$verdict" in
+        fixed)   log "  ok        $name $ver  ($pyl)  $sitep" ;;
+        covered) log "  covered   $name $ver  ($pyl)  $sitep (the site cert replaces its certifi)" ;;
+        apple)   log "  apple     $name $ver  ($pyl)  $sitep (Apple-signed; covered by the site cert, still reported by scanners)"
                  n_apple=$((n_apple + 1)) ;;
-        upgrade-pip)
-                 log "  UPGRADE   pip $ver  $envd -> run <env>/bin/python -m pip install --upgrade 'pip>=$FIXED_PIP'"
-                 add_issue "pip $ver in $envd needs $FIXED_PIP+ (the site cert does not replace its certifi)" ;;
-        upgrade-certifi)
-                 log "  UPGRADE   certifi $ver  $envd -> run <env>/bin/python -m pip install --upgrade 'certifi>=$FIXED_CERTIFI'"
-                 add_issue "certifi $ver in $envd needs $FIXED_CERTIFI+" ;;
+        orphan)  log "  ORPHAN    $name $ver  ($pyl)  $sitep -- no Python $pyver is installed at $envd; nothing can load it. Remove the folder: rm -rf '$(dirname "$sitep")'"
+                 add_issue "$name $ver in $sitep is left over from an uninstalled Python $pyver; delete $(dirname "$sitep")" ;;
+        upgrade-pip|upgrade-certifi)
+                 envpy=$(env_python "$envd" "$pyver")
+                 extra=""
+                 for bp in $BREW_PREFIXES; do [ "$envd" = "$bp" ] && extra=" --break-system-packages"; done
+                 log "  UPGRADE   $name $ver  ($pyl)  $sitep -> run $envpy -m pip install --upgrade$extra '$want'"
+                 if [ "$verdict" = upgrade-pip ]; then
+                     add_issue "pip $ver ($pyl) in $sitep needs $FIXED_PIP+ (the site cert does not replace its certifi)"
+                 else
+                     add_issue "certifi $ver ($pyl) in $sitep needs $FIXED_CERTIFI+"
+                 fi ;;
         *)       log "  ?         $dist (version not readable)" ;;
     esac
 done < "$WORK/dists.txt"
