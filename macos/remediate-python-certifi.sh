@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-# remediate-python-certifi.sh  (v3)
+# remediate-python-certifi.sh  (v4)
 # Remediates : CVE-2026-144304 (GHSA-6q48-6c7w-9gw2). certifi before 2026.10.18,
 #              and every pip that vendors it (fixed in pip 26.2.2), trusts the
 #              emSign ECC Root CA - G3 hierarchy, whose eMudhra intermediates
@@ -39,14 +39,16 @@
 #        scanners read the old record and pip upgrades never remove it, so
 #        the fix is deleting that .dist-info folder.
 #   Each environment is logged with its Python version and site-packages
-#   path, and UPGRADE lines name that environment's interpreter.
+#   path, and UPGRADE lines name that environment's interpreter. For a
+#   per-user site (~/Library/Python/X.Y, from pip install --user) that is the
+#   Python X.Y that owns it, run as that user with --user.
 #   Apple's pip 21.2.4 is still reported by scanners by version after this;
 #   it needs a documented exception until Apple ships a fixed CLT / Xcode.
 #
 # CONFIG -- Mosyle passes no environment variables. Edit the block below
 # before paste, or pass the same names from a terminal (DRY_RUN=1 ...).
-# LOG_DIR, USERS_DIR, SCAN_ROOTS, KEYCHAINS, PYTHON_CANDIDATES, BREW_PREFIXES
-# may be set for tests.
+# LOG_DIR, USERS_DIR, SCAN_ROOTS, KEYCHAINS, PYTHON_CANDIDATES, BREW_PREFIXES,
+# PYORG_FRAMEWORK, APPLE_PY_FRAMEWORKS may be set for tests.
 #
 # Exit: 0 = pip config and bundle in place and verified; nothing else found
 #       2 = in place, but an environment needs a pip / certifi upgrade, or a
@@ -98,6 +100,8 @@ PYTHON_CANDIDATES="${PYTHON_CANDIDATES:-/Library/Developer/CommandLineTools/usr/
 SECURITY_BIN="${SECURITY_BIN:-/usr/bin/security}"
 OPENSSL_BIN="${OPENSSL_BIN:-/usr/bin/openssl}"
 BREW_PREFIXES="${BREW_PREFIXES:-/opt/homebrew /usr/local}"
+PYORG_FRAMEWORK="${PYORG_FRAMEWORK:-/Library/Frameworks/Python.framework}"
+APPLE_PY_FRAMEWORKS="${APPLE_PY_FRAMEWORKS:-/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework /Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework}"
 # pip turned on truststore by default in 24.2 (Python 3.10+); from then on a
 # cert setting adds CAs instead of replacing the vendored certifi.
 TRUSTSTORE_PIP="24.2"
@@ -193,7 +197,11 @@ pip_conf_cert() {
 dist_info_fields() {
     di_base=${1##*/}; di_base=${di_base%.dist-info}
     di_name=${di_base%%-*}; di_ver=${di_base#*-}
-    di_py=$(echo "$1" | sed -n 's#.*/lib/python\([0-9][0-9]*\.[0-9][0-9]*\)/.*#\1#p')
+    # lib/pythonX.Y or free-threaded lib/pythonX.Yt; else the per-user
+    # site ~/Library/Python/X.Y/lib/python/site-packages (pip install --user).
+    di_py=$(echo "$1" | sed -n 's#.*/lib/python\([0-9][0-9]*\.[0-9][0-9]*\)t\{0,1\}/.*#\1#p')
+    [ -n "$di_py" ] ||
+        di_py=$(echo "$1" | sed -n 's#.*/Library/Python/\([0-9][0-9]*\.[0-9][0-9]*\)/lib/python/site-packages/.*#\1#p')
     di_apple=0
     case "$1" in
         */CommandLineTools/*|*/Xcode*.app/Contents/Developer/*) di_apple=1 ;;
@@ -237,6 +245,28 @@ env_python() {
     elif [ -x "$1/bin/python3" ] || [ -z "$2" ]; then echo "$1/bin/python3"
     else echo "$1/bin/python$2"
     fi
+}
+
+# Owner and interpreter for a per-user site dist-info $1
+# (/Users/<u>/Library/Python/X.Y/lib/python/site-packages/...), Python $2
+# -> "<u>|<python>|<extra pip flag>". The interpreter is the first Python
+# X.Y found in $BREW_PREFIXES, the python.org framework, then Apple's
+# CLT / Xcode Python (/usr/bin/python3) when it is X.Y. Homebrew Pythons
+# refuse --user installs without --break-system-packages (PEP 668).
+user_site_target() {
+    us_u=$(echo "$1" | sed -n 's#^.*/\([^/][^/]*\)/Library/Python/[0-9.]*/lib/python/site-packages/.*#\1#p')
+    for us_p in $BREW_PREFIXES; do
+        if [ -x "$us_p/bin/python$2" ]; then
+            echo "$us_u|$us_p/bin/python$2| --break-system-packages"; return 0
+        fi
+    done
+    if [ -x "$PYORG_FRAMEWORK/Versions/$2/bin/python$2" ]; then
+        echo "$us_u|$PYORG_FRAMEWORK/Versions/$2/bin/python$2|"; return 0
+    fi
+    for us_d in $APPLE_PY_FRAMEWORKS; do
+        if [ -d "$us_d/Versions/$2" ]; then echo "$us_u|/usr/bin/python3|"; return 0; fi
+    done
+    echo "$us_u|python$2|"
 }
 
 # True when dist-info $1 (Python $2) sits in <prefix>/lib/pythonX.Y/site-packages
@@ -505,10 +535,17 @@ while IFS= read -r dist; do
                  log "  STALE     $name $ver  ($pyl)  $sitep -- leftover record; the installed $name is $live. Remove it: rm -rf '$dist'"
                  add_issue "$name $ver record in $sitep is a leftover (installed: $live); delete $dist" ;;
         upgrade-pip|upgrade-certifi)
-                 envpy=$(env_python "$envd" "$pyver")
-                 extra=""
-                 for bp in $BREW_PREFIXES; do [ "$envd" = "$bp" ] && extra=" --break-system-packages"; done
-                 log "  UPGRADE   $name $ver  ($pyl)  $sitep -> run $envpy -m pip install --upgrade$extra '$want'"
+                 case "$dist" in
+                     */Library/Python/*/lib/python/site-packages/*)
+                         ust=$(user_site_target "$dist" "$pyver")
+                         usu=${ust%%|*}; rest=${ust#*|}; envpy=${rest%%|*}; extra=${rest#*|}
+                         log "  UPGRADE   $name $ver  ($pyl)  $sitep -> as $usu run $envpy -m pip install --user --upgrade$extra '$want'" ;;
+                     *)
+                         envpy=$(env_python "$envd" "$pyver")
+                         extra=""
+                         for bp in $BREW_PREFIXES; do [ "$envd" = "$bp" ] && extra=" --break-system-packages"; done
+                         log "  UPGRADE   $name $ver  ($pyl)  $sitep -> run $envpy -m pip install --upgrade$extra '$want'" ;;
+                 esac
                  if [ "$verdict" = upgrade-pip ]; then
                      add_issue "pip $ver ($pyl) in $sitep needs $FIXED_PIP+ (the site cert does not replace its certifi)"
                  else
