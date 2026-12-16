@@ -468,6 +468,35 @@ The log also shows `HKLM\Software\Cisco Spark Native\AutoUpgradeEnabled` (0 = We
 | `-ForceClose` | switch | off | Close a running Webex App before updating. Ends any meeting or call in progress. |
 | `-DryRun` | switch | off | Inventory and report what would be done; change nothing. |
 
+## Update-Zoom.ps1
+Updates Zoom Workplace for Windows to the release Zoom currently ships. Tenable's ZSB plugins, for example 365307 (ZSB-26020) and 365308 (ZSB-26022), are fixed in 7.2.0. There is no pinned version: the target is whatever `zoom.us/client/latest/ZoomInstallerFull.msi?archType=x64` (or `archType=arm64`) redirects to. On 2026-12-16 that was `cdn.zoom.us/prod/7.2.5.51704/x64/ZoomInstallerFull.msi`. Zoom writes one version three ways. `Zoom.exe` says 7.2.5.51704, the MSI and its Add/Remove entry say 7.2.51704 (major.minor.build, the form Tenable reports, e.g. 7.0.38856), and the link says 7.2.5.51704. The script compares them build-aware. A copy's version is the lower of `Zoom.exe` and its Add/Remove entry. The 32-bit EC agent is relaunched into 64-bit PowerShell.
+
+The MSI is cached as `C:\ProgramData\CompoSecure\Zoom\ZoomInstallerFull_<version>_<arch>.msi`. If the download fails, the script uses a staged `ZoomInstallerFull*.msi` beside the script (EC Dependency File) or in `C:\`. Any MSI must be:
+- a real MSI;
+- Authenticode-signed by Zoom (`O=Zoom Communications, Inc.`, or the former `Zoom Video Communications, Inc.`);
+- the `Zoom Workplace (64-bit)` (or ARM64) product;
+- not older than the latest version.
+
+The x64 MSI shares its UpgradeCode with the 32-bit MSI, so it replaces a 32-bit copy in `Program Files (x86)`. The 32-bit line ended at 6.6.x, so 32-bit Windows has no fixed build (exit `2`).
+
+- **Machine-wide copy** (`C:\Program Files\Zoom\bin`, Tenable's usual path): `msiexec /i … /qn /norestart` as SYSTEM. The install is deferred while a meeting is in progress (`CptHost.exe` running) unless `-ForceClose`. An open Zoom with no meeting is closed first and reopened for its user afterwards.
+- **Per-user copy** (`C:\Users\<user>\AppData\Roaming\Zoom\bin`): SYSTEM cannot upgrade it, and Zoom updates it itself when the user opens Zoom. Once the machine-wide copy is verified current, an older per-user copy that is not running is removed. The script deletes its `bin` folder and the `ZoomUMX` Add/Remove entry, and keeps the user's data. With no machine-wide copy, per-user copies are only reported, unless `-InstallMachineWide`.
+
+Exit codes:
+- `0`: every copy is current, or Zoom is not installed.
+- `3010`: updated; reboot to finish.
+- `2`: a copy is still old. The cause is a meeting in progress, a per-user copy that is running or kept, 32-bit Windows, or a staged MSI used while the latest version could not be confirmed online. Re-run to confirm.
+- `1`: no usable installer, or msiexec failed.
+
+EC success codes: `0,3010`. Logs: `C:\Logs\CompoSecure\Zoom_<timestamp>.log`, plus `Zoom_<timestamp>_msiexec.log` beside it.
+
+| Argument | Type | Default | Description |
+|----------|------|---------|-------------|
+| `-ForceClose` | switch | off | Close Zoom even during a meeting. Ends the meeting. |
+| `-KeepUserCopies` | switch | off | Report older per-user copies instead of removing them. |
+| `-InstallMachineWide` | switch | off | On a machine with only per-user copies, install the machine-wide copy (then remove the older per-user copies). |
+| `-DryRun` | switch | off | Inventory and report what would be done; change nothing. |
+
 ## Remove-3DViewer.ps1
 Removes the Microsoft 3D Viewer Store app.
 
