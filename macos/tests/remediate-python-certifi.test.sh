@@ -125,6 +125,21 @@ cert = /corp.pem"
   u 'lone old certifi matching its code -> not stale' "$(stale_dist "$fix/s/certifi-2024.2.2.dist-info" certifi 2024.2.2 && echo y || echo n)" 'n'
   rm -f "$fix/s/pip/__init__.py"
   u 'unreadable code version -> not stale' "$(stale_dist "$fix/s/pip-24.0.dist-info" pip 24.0 && echo y || echo n)" 'n'
+  u 'user site 3.9 fields' "$(dist_info_fields /Users/janderson/Library/Python/3.9/lib/python/site-packages/pip-25.2.dist-info)" 'pip|25.2|3.9|0'
+  u 'CSMB-047 user-site pip 25.2 on 3.9 -> covered' "$(classify_dist 'pip|25.2|3.9|0')" 'covered'
+  u 'CSMB-047 user-site pip 25.2 on 3.11 -> upgrade' "$(classify_dist "$(dist_info_fields /Users/janderson/Library/Python/3.11/lib/python/site-packages/pip-25.2.dist-info)")" 'upgrade-pip'
+  u 'free-threaded python3.15t fields' "$(dist_info_fields /opt/homebrew/lib/python3.15t/site-packages/certifi-2026.11.20.dist-info)" 'certifi|2026.11.20|3.15|0'
+  mkdir -p "$fix/t/brew/bin" "$fix/t/pyorg/Versions/3.12/bin" "$fix/t/clt/Versions/3.9"
+  : > "$fix/t/brew/bin/python3.11"; : > "$fix/t/pyorg/Versions/3.12/bin/python3.12"
+  chmod +x "$fix/t/brew/bin/python3.11" "$fix/t/pyorg/Versions/3.12/bin/python3.12"
+  (
+    export BREW_PREFIXES="$fix/t/brew" PYORG_FRAMEWORK="$fix/t/pyorg" APPLE_PY_FRAMEWORKS="/nowhere $fix/t/clt"
+    u 'user site 3.9 -> Apple python3' "$(user_site_target /Users/ddecamp/Library/Python/3.9/lib/python/site-packages/certifi-2026.4.22.dist-info 3.9)" 'ddecamp|/usr/bin/python3|'
+    u 'user site 3.11 -> Homebrew python, PEP 668 flag' "$(user_site_target /Users/janderson/Library/Python/3.11/lib/python/site-packages/pip-25.2.dist-info 3.11)" "janderson|$fix/t/brew/bin/python3.11| --break-system-packages"
+    u 'user site 3.12 -> python.org framework' "$(user_site_target /Users/Shared/x/Library/Python/3.12/lib/python/site-packages/pip-25.2.dist-info 3.12)" "x|$fix/t/pyorg/Versions/3.12/bin/python3.12|"
+    u 'user site 3.8, no interpreter -> python3.8' "$(user_site_target /Users/u/Library/Python/3.8/lib/python/site-packages/pip-25.2.dist-info 3.8)" 'u|python3.8|'
+    exit $ufail
+  ) || ufail=1
   u 'env root' "$(env_root /Users/u/proj/.venv/lib/python3.12/site-packages/pip-26.0.dist-info)" '/Users/u/proj/.venv'
   exit $ufail
 ) || fail=1
@@ -268,6 +283,19 @@ check_grep 'covered pip 24.0 record is STALE' "STALE +pip 24.0 +\(Python 3.12\)"
 check_nogrep 'stale pip not an UPGRADE' 'UPGRADE +pip' "$R/out.txt"
 check_grep 'old certifi without a sibling record stays UPGRADE' "UPGRADE +certifi 2024.2.2 +\(Python 3.12\)" "$R/out.txt"
 check_grep 'stale record in RESULT' 'pip 24.3.1 record in .* is a leftover \(installed: 26.2.2\)' "$R/out.txt"
+
+# CSMB-047 / CSMB-020: pip install --user packages in ~/Library/Python/X.Y.
+make_fixture
+mkdir -p "$R/Users/janderson/Library/Python/3.9/lib/python/site-packages/pip-25.2.dist-info" \
+         "$R/Users/janderson/Library/Python/3.9/lib/python/site-packages/certifi-2026.4.22.dist-info" \
+         "$R/Users/janderson/Library/Python/3.11/lib/python/site-packages/certifi-2025.7.14.dist-info" \
+         "$R/brew/bin"
+: > "$R/brew/bin/python3.11"; chmod +x "$R/brew/bin/python3.11"
+check 'user sites -> 2' "$(run env BREW_PREFIXES="$R/brew" PYORG_FRAMEWORK=/nowhere APPLE_PY_FRAMEWORKS="$R/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework")" '2'
+check_grep 'user-site pip on 3.9 is covered' 'covered +pip 25.2 +\(Python 3.9\) .*janderson/Library/Python/3.9' "$R/out.txt"
+check_grep 'user-site certifi on 3.9: Apple python3 --user as janderson' "UPGRADE +certifi 2026.4.22 +\(Python 3.9\) .* -> as janderson run /usr/bin/python3 -m pip install --user --upgrade 'certifi>=2026.10.19'" "$R/out.txt"
+check_grep 'user-site certifi on 3.11: Homebrew python3.11 --user with PEP 668 flag' "UPGRADE +certifi 2025.7.14 +\(Python 3.11\) .* -> as janderson run $R/brew/bin/python3.11 -m pip install --user --upgrade --break-system-packages" "$R/out.txt"
+check_nogrep 'no unknown Python version' 'Python \?' "$R/out.txt"
 
 if [ "$fail" != 0 ]; then echo; echo 'Some tests FAILED'; exit 1; fi
 echo; echo 'All tests passed'
