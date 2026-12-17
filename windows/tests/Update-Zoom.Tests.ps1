@@ -148,6 +148,37 @@ Assert-Eq (Get-ZmOutcome -Items @((It 'Machine' '6.6.23272')) -Target (V '7.0') 
 Assert-Eq (Get-ZmOutcome -Items @((It 'Machine' '7.2.51704'), (It 'User' '7.0.0.38856')) -Target $t -InstallerMissing $false -NoFixedBuild $false -TargetConfirmed $true).Exit 2 'per-user copy left -> 2'
 Assert-Eq (Get-ZmOutcome -Items @((It 'Machine' '7.2.51704')) -Target (V '7.2.51704') -InstallerMissing $false -NoFixedBuild $false -TargetConfirmed $false).Exit 2 'staged install, latest not confirmed -> 2'
 
+# --- Broken registration repair (CSLT-217, 2026-12-17) ------------------------------
+# Zoom.exe gone, Add/Remove still {3DC6B3F0-0AD7-4B51-AFA2-59605590EAC5} 7.0.38856,
+# upgrade failed: Error 1714 ... System Error 1612. Repair log:
+#   Note: 1: 1316 2: C:\Windows\Temp\359321-ZoomInstallerFull_7.0.5.38856_x64.msi
+# Registry PackageCode B43A0262A348F334DBCEF9B5CC01B23C matched the CDN 7.0.5.38856 MSI
+# (revision {2620A34B-843A-433F-BDEC-9F5BCC102BC3}); /fvomus from that name, then the
+# upgrade, both exit 0 -> Zoom.exe 7.2.5.51704.
+Assert-Eq (ConvertTo-ZmPackedGuid -Guid '{3DC6B3F0-0AD7-4B51-AFA2-59605590EAC5}') '0F3B6CD37DA015B4FA2A95065509AE5C' 'product code packs to the Installer\Products key'
+Assert-Eq (ConvertTo-ZmPackedGuid -Guid '{2620A34B-843A-433F-BDEC-9F5BCC102BC3}') 'B43A0262A348F334DBCEF9B5CC01B23C' 'MSI revision packs to the registered PackageCode'
+Assert-Eq (ConvertTo-ZmPackedGuid -Guid '{C819B794-A45C-4F27-9860-0C86492A52CC}') '497B918CC54A72F48906C06894A225CC' 'UpgradeCode packs'
+Assert-Eq (ConvertFrom-ZmPackedGuid -Packed '0F3B6CD37DA015B4FA2A95065509AE5C') '{3DC6B3F0-0AD7-4B51-AFA2-59605590EAC5}' 'packed key back to the product code'
+Assert-Eq (ConvertTo-ZmPackedGuid -Guid 'ZoomUMX') '' 'not a GUID'
+Assert-Eq (Get-ZmProductArch -Name 'Zoom Workplace (64-bit)') 'x64' 'x64 product'
+Assert-Eq (Get-ZmProductArch -Name 'Zoom Workplace (32-bit)') 'x86' 'x86 product'
+Assert-Eq (Get-ZmProductArch -Name 'Zoom Workplace (ARM64)') 'arm64' 'arm64 product'
+Assert-Eq (Test-ZmNeedsRepair -ExeExists $true -CacheExists $true) '' 'healthy install: no repair'
+Assert-Eq (Test-ZmNeedsRepair -ExeExists $false -CacheExists $false) 'Zoom.exe is missing, its cached installer is missing' 'CSLT-217: both missing'
+Assert-Eq (Test-ZmNeedsRepair -ExeExists $true -CacheExists $false) 'its cached installer is missing' 'cache gone alone still blocks the upgrade'
+$urls = @(Get-ZmSourceUrls -RegVersion '7.0.38856' -PackageName '359321-ZoomInstallerFull_7.0.5.38856_x64.msi' -Arch 'x64' -MaxPatch 15)
+Assert-Eq $urls[0] 'https://cdn.zoom.us/prod/7.0.5.38856/x64/ZoomInstallerFull.msi' 'patch from the registered package name goes first'
+Assert-Eq $urls.Count 16 'then every other patch 0-15, once'
+Assert-Eq (@($urls | Where-Object { $_ -match '/7\.0\.5\.' }).Count) 1 'patch 5 not repeated'
+$urls = @(Get-ZmSourceUrls -RegVersion '7.0.38856' -PackageName 'ZoomInstallerFull.msi' -Arch 'x64' -MaxPatch 15)
+Assert-Eq $urls[0] 'https://cdn.zoom.us/prod/7.0.0.38856/x64/ZoomInstallerFull.msi' 'no version in the name: from patch 0'
+$urls = @(Get-ZmSourceUrls -RegVersion '7.0.38856' -PackageName 'ZoomInstallerFull_7.1.2.40000.msi' -Arch 'x64' -MaxPatch 15)
+Assert-Eq $urls[0] 'https://cdn.zoom.us/prod/7.0.0.38856/x64/ZoomInstallerFull.msi' 'a different build in the name is ignored'
+Assert-Eq (@(Get-ZmSourceUrls -RegVersion '6.6.23272' -PackageName '' -Arch 'x86' -MaxPatch 15))[11] 'https://cdn.zoom.us/prod/6.6.11.23272/ZoomInstallerFull.msi' '32-bit builds have no arch folder'
+Assert-Eq (@(Get-ZmSourceUrls -RegVersion '7.2.5.90525' -PackageName '' -Arch 'arm64' -MaxPatch 15)) 'https://cdn.zoom.us/prod/7.2.5.90525/arm64/ZoomInstallerFull.msi' 'a known patch is the only URL'
+Assert-Eq (@(Get-ZmSourceUrls -RegVersion '7.2' -PackageName '' -Arch 'x64' -MaxPatch 15)).Count 0 'no build number: nothing to try'
+Assert-Eq (Get-ZmRepairArguments -Msi 'C:\ProgramData\CompoSecure\Zoom\repair\359321-ZoomInstallerFull_7.0.5.38856_x64.msi' -Log 'C:\Logs\CompoSecure\Zoom_repair.log') ('/fvomus ' + $q + 'C:\ProgramData\CompoSecure\Zoom\repair\359321-ZoomInstallerFull_7.0.5.38856_x64.msi' + $q + ' /qn /norestart /l*v ' + $q + 'C:\Logs\CompoSecure\Zoom_repair.log' + $q) 'repair arguments'
+
 # --- Relaunch ----------------------------------------------------------------------
 Assert-True (Test-Needs64BitRelaunch -Is64BitOS $true -Is64BitProcess $false) '32-bit agent on 64-bit Windows relaunches'
 Assert-True (-not (Test-Needs64BitRelaunch -Is64BitOS $true -Is64BitProcess $true)) '64-bit process does not relaunch'
