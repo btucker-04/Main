@@ -34,6 +34,14 @@
          meeting is in progress (CptHost.exe running) unless -ForceClose. An
          open Zoom with no meeting is closed first and reopened for its user
          afterwards.
+         A Zoom Workplace MSI still registered after its program files were
+         deleted counts as an old machine copy (Tenable reads the
+         registration). If it has no Zoom.exe or its cached MSI in
+         C:\Windows\Installer is gone, the upgrade cannot remove it (Error
+         1714 / System Error 1612), so it is first repaired (msiexec /fvomus)
+         from its own build's MSI on cdn.zoom.us, saved under the package name
+         Windows registered and checked against the registered product and
+         package codes.
       4. Per-user copies: SYSTEM cannot upgrade a user's own Zoom. Once the
          machine copy is verified current, an older per-user copy that is not
          running is removed (its bin folder and ZoomUMX entry; the user's data
@@ -64,7 +72,8 @@
           3010 = updated, a reboot finishes it;
           2 = a copy is still old: meeting in progress, per-user copy left,
               latest version not confirmed online, or 32-bit Windows;
-          1 = no usable installer, or the install failed.
+          1 = no usable installer, the install failed, or a broken old copy
+              could not be repaired.
     EC success codes 0,3010.
 #>
 
@@ -81,6 +90,8 @@ $MsiTimeoutSeconds = 900
 $DownloadTimeoutSeconds = 900
 $MeetingProcesses = @('CptHost', 'aomhost', 'aomhost64')
 $ZoomProcesses = @('Zoom')
+$UpgradeCode = '{C819B794-A45C-4F27-9860-0C86492A52CC}'
+$MaxSourcePatch = 15
 
 function Test-Needs64BitRelaunch {
     param([bool]$Is64BitOS, [bool]$Is64BitProcess)
@@ -292,6 +303,78 @@ function Select-ZmRegistrationVersion {
     return ''
 }
 
+function ConvertTo-ZmPackedGuid {
+    # Windows Installer's registry form of a GUID ({3DC6B3F0-0AD7-4B51-AFA2-
+    # 59605590EAC5} -> 0F3B6CD37DA015B4FA2A95065509AE5C). The same shuffle
+    # turns a packed GUID back into plain hex. '' when not a GUID.
+    param([string]$Guid)
+    $h = ($Guid -replace '[{}-]', '').ToUpper()
+    if ($h -notmatch '^[0-9A-F]{32}$') { return '' }
+    $out = (-join $h.Substring(0, 8).ToCharArray()[7..0]) + (-join $h.Substring(8, 4).ToCharArray()[3..0]) + (-join $h.Substring(12, 4).ToCharArray()[3..0])
+    for ($i = 16; $i -lt 32; $i += 2) { $out += ([string]$h[$i + 1] + [string]$h[$i]) }
+    return $out
+}
+
+function ConvertFrom-ZmPackedGuid {
+    param([string]$Packed)
+    $h = ConvertTo-ZmPackedGuid -Guid $Packed
+    if (-not $h) { return '' }
+    return ('{' + $h.Substring(0, 8) + '-' + $h.Substring(8, 4) + '-' + $h.Substring(12, 4) + '-' + $h.Substring(16, 4) + '-' + $h.Substring(20, 12) + '}')
+}
+
+function Get-ZmProductArch {
+    # Architecture of a registered Zoom Workplace product, from its name.
+    param([string]$Name)
+    if ($Name -match '\(32-bit\)') { return 'x86' }
+    if ($Name -match '(?i)arm') { return 'arm64' }
+    return 'x64'
+}
+
+function Test-ZmNeedsRepair {
+    # Why a registered Zoom MSI must be repaired before the upgrade can remove
+    # it ('' = it need not be). Without Zoom.exe its uninstall custom actions
+    # have nothing to run; without the cached MSI in C:\Windows\Installer the
+    # upgrade fails with Error 1714 / System Error 1612 (CSLT-217, 2026-12-17).
+    param([bool]$ExeExists, [bool]$CacheExists)
+    $why = @()
+    if (-not $ExeExists) { $why += 'Zoom.exe is missing' }
+    if (-not $CacheExists) { $why += 'its cached installer is missing' }
+    return ($why -join ', ')
+}
+
+function Get-ZmSourceUrls {
+    # cdn.zoom.us URLs that may hold a registered build's own MSI. The
+    # registration has major.minor.build (7.0.38856) but the CDN folder needs
+    # the patch too (7.0.5.38856), so patches 0..MaxPatch are tried; a patch
+    # read from the registered package name (359321-ZoomInstallerFull_
+    # 7.0.5.38856_x64.msi) goes first.
+    param([string]$RegVersion, [string]$PackageName, [string]$Arch, [int]$MaxPatch)
+    $v = ConvertTo-ZmVersion -Text $RegVersion
+    if (-not $v -or $null -eq $v.Build) { return @() }
+    $tail = '/x64/ZoomInstallerFull.msi'
+    if ($Arch -eq 'x86') { $tail = '/ZoomInstallerFull.msi' }
+    elseif ($Arch -eq 'arm64') { $tail = '/arm64/ZoomInstallerFull.msi' }
+    $patches = @(0..$MaxPatch)
+    if ($null -ne $v.Patch) { $patches = @($v.Patch) }
+    elseif ($PackageName -match '(\d+)\.(\d+)\.(\d+)\.(\d+)') {
+        $m = $matches
+        if ([int]$m[1] -eq $v.Major -and [int]$m[2] -eq $v.Minor -and [int]$m[4] -eq $v.Build) {
+            $first = [int]$m[3]
+            $patches = @($first) + @($patches | Where-Object { $_ -ne $first })
+        }
+    }
+    return @($patches | ForEach-Object { 'https://cdn.zoom.us/prod/' + $v.Major + '.' + $v.Minor + '.' + $_ + '.' + $v.Build + $tail })
+}
+
+function Get-ZmRepairArguments {
+    # /fvomus: re-cache the package from this file (v), restore missing files
+    # (o), machine and user registry (m, u), shortcuts (s). Windows accepts
+    # the file only under the name it registered (SourceList PackageName).
+    param([string]$Msi, [string]$Log)
+    $q = [char]34
+    return ('/fvomus ' + $q + $Msi + $q + ' /qn /norestart /l*v ' + $q + $Log + $q)
+}
+
 function Get-ZmOutcome {
     # Items (after): Scope, Version, Action, Result ('' | 'Failed' | 'Reboot').
     param($Items, $Target, [bool]$InstallerMissing, [bool]$NoFixedBuild, [bool]$TargetConfirmed)
@@ -375,6 +458,29 @@ function Get-ZmUserRegistrationVersion {
     return ''
 }
 
+function Get-ZmMsiProducts {
+    # Per-machine Zoom Workplace MSIs registered under Zoom's UpgradeCode,
+    # with what a repair needs: product and package codes, the package name
+    # Windows registered, and its cached copy.
+    $out = @()
+    $uc = Get-Item -LiteralPath ('HKLM:\SOFTWARE\Classes\Installer\UpgradeCodes\' + (ConvertTo-ZmPackedGuid -Guid $UpgradeCode)) -ErrorAction SilentlyContinue
+    if (-not $uc) { return $out }
+    foreach ($packed in @($uc.GetValueNames() | Where-Object { $_ -match '^[0-9A-Fa-f]{32}$' })) {
+        $ip = Get-ItemProperty -LiteralPath ('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Products\' + $packed + '\InstallProperties') -ErrorAction SilentlyContinue
+        if (-not $ip) { continue }
+        $pp = Get-ItemProperty -LiteralPath ('HKLM:\SOFTWARE\Classes\Installer\Products\' + $packed) -ErrorAction SilentlyContinue
+        $src = Get-ItemProperty -LiteralPath ('HKLM:\SOFTWARE\Classes\Installer\Products\' + $packed + '\SourceList') -ErrorAction SilentlyContinue
+        $name = '' + $ip.DisplayName
+        $arch = Get-ZmProductArch -Name $name
+        $dir = $(if ($arch -eq 'x86' -and ${env:ProgramFiles(x86)}) { ${env:ProgramFiles(x86)} + '\Zoom\bin' } else { $env:ProgramFiles + '\Zoom\bin' })
+        $out += [pscustomobject]@{
+            ProductCode = (ConvertFrom-ZmPackedGuid -Packed $packed); Name = $name; Version = ('' + $ip.DisplayVersion); Arch = $arch; Dir = $dir
+            PackageCode = $(if ($pp) { '' + $pp.PackageCode } else { '' }); PackageName = $(if ($src) { '' + $src.PackageName } else { '' }); LocalPackage = ('' + $ip.LocalPackage)
+        }
+    }
+    return $out
+}
+
 function Get-ZmInstalls {
     param($Profiles)
     $items = @()
@@ -387,7 +493,12 @@ function Get-ZmInstalls {
         $fv = Get-FileVersionText -Path $exe
         $rv = Select-ZmRegistrationVersion -Entries $regs -Dir $m.Dir -IsX86Dir $m.X86
         $v = Get-ZmReadVersion -FileVersion $fv -RegVersion $rv
-        $items += [pscustomobject]@{ Scope = 'Machine'; Dir = $m.Dir; Version = $v; FileVersion = $fv; RegVersion = $rv; User = $null; Action = ''; Result = '' }
+        $items += [pscustomobject]@{ Scope = 'Machine'; Dir = $m.Dir; Version = $v; FileVersion = $fv; RegVersion = $rv; User = $null; Action = ''; Result = ''; Broken = $false }
+    }
+    foreach ($pr in @(Get-ZmMsiProducts)) {
+        if (@($items | Where-Object { $_.Dir -ieq $pr.Dir }).Count -gt 0) { continue }
+        $v = Get-ZmReadVersion -FileVersion '' -RegVersion $pr.Version
+        $items += [pscustomobject]@{ Scope = 'Machine'; Dir = $pr.Dir; Version = $v; FileVersion = ''; RegVersion = $pr.Version; User = $null; Action = ''; Result = ''; Broken = $true }
     }
     foreach ($p in @($Profiles)) {
         $root = $p.ProfilePath + '\AppData\Roaming\Zoom'
@@ -405,13 +516,14 @@ function Get-ZmInstalls {
 
 function Write-ZmInstalls {
     param($Items, $Target)
-    if (@($Items).Count -eq 0) { Write-Log '  No Zoom Workplace found (no Zoom.exe in Program Files or any AppData\Roaming\Zoom\bin).'; return }
+    if (@($Items).Count -eq 0) { Write-Log '  No Zoom Workplace found (no Zoom.exe in Program Files or any AppData\Roaming\Zoom\bin, and no Zoom Workplace MSI registered).'; return }
     foreach ($i in $Items) {
         $who = $(if ($i.User) { '  [' + $i.User.Name + ']' } else { '' })
         $ver = $(if ($i.Version) { $i.Version.Text } else { 'unreadable' })
         $src = ' (Zoom.exe ' + $(if ($i.FileVersion) { $i.FileVersion } else { '-' }) + ', Add/Remove ' + $(if ($i.RegVersion) { $i.RegVersion } else { '-' }) + ')'
         $state = ''
         if ($Target) { $state = $(if ($i.Version -and (Compare-ZmVersion $i.Version $Target) -ge 0) { '  ok' } else { '  OLD' }) }
+        if ($i.Broken) { $src += ' -- registered, but its program files are gone' }
         Write-Log ('  ' + $i.Scope.PadRight(7) + ' ' + $i.Dir + '  ' + $ver + $src + $state + $who) -Level $(if ($state -eq '  OLD') { 'WARN' } else { 'INFO' })
     }
 }
@@ -489,6 +601,77 @@ function Get-MsiProperty {
         if ($view) { try { $null = $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null) } catch { } }
         foreach ($o in @($rec, $view, $db, $installer)) { if ($o) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($o) } }
     }
+}
+
+function Get-MsiPackageCode {
+    # Summary information property 9 (revision number) is the package code.
+    param([string]$Path)
+    $installer = $null; $si = $null
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $si = $installer.GetType().InvokeMember('SummaryInformation', 'GetProperty', $null, $installer, @($Path, 0))
+        return ('' + $si.GetType().InvokeMember('Property', 'GetProperty', $null, $si, @(9)))
+    } catch {
+        return ''
+    } finally {
+        foreach ($o in @($si, $installer)) { if ($o) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($o) } }
+    }
+}
+
+function Test-ZmUrlExists {
+    # HEAD: cdn.zoom.us answers 403 for a build folder it does not have.
+    param([string]$Url)
+    $resp = $null
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Method = 'HEAD'
+        $req.Timeout = 30000
+        $req.UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
+        $resp = $req.GetResponse()
+        return ([int]$resp.StatusCode -eq 200)
+    } catch {
+        return $false
+    } finally {
+        if ($resp) { $resp.Close() }
+    }
+}
+
+function Repair-ZmProduct {
+    # Repairs a broken registered Zoom MSI from its own build's installer so
+    # the upgrade can remove it. Returns $true when the repair succeeded.
+    param($Product, [string]$Reason)
+    Write-Log ('  ' + $Product.Name + ' ' + $Product.Version + ' ' + $Product.ProductCode + ': ' + $Reason + '.') -Level WARN
+    Write-Log '    The upgrade cannot remove it like this (Error 1714 / 1612). Repairing it from its original installer first.' -Level WARN
+    $dir = $StageDir + '\repair'
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $name = $(if ($Product.PackageName) { $Product.PackageName } else { 'ZoomInstallerFull.msi' })
+    $path = $dir + '\' + $name
+    foreach ($u in @(Get-ZmSourceUrls -RegVersion $Product.Version -PackageName $Product.PackageName -Arch $Product.Arch -MaxPatch $MaxSourcePatch)) {
+        if (-not (Test-ZmUrlExists -Url $u)) { continue }
+        Write-Log ('    Download: ' + $u + ' -> ' + $path)
+        try {
+            Invoke-WebRequest -Uri $u -OutFile $path -UseBasicParsing -TimeoutSec $DownloadTimeoutSeconds -UserAgent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
+        } catch {
+            Write-Log ('    Download failed: ' + $_.Exception.Message) -Level WARN
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            continue
+        }
+        $c = Get-InstallerCandidate -Path $path -Source 'repair'
+        $pc = Get-MsiProperty -Path $path -Name 'ProductCode'
+        $pkg = ConvertTo-ZmPackedGuid -Guid (Get-MsiPackageCode -Path $path)
+        if (-not ($c.IsMsi -and $c.Signed -and $pc -ieq $Product.ProductCode -and $pkg -ieq $Product.PackageCode)) {
+            Write-Log ('    Not the registered build (product ' + $pc + ', package ' + $pkg + '; registered ' + $Product.ProductCode + ', ' + $Product.PackageCode + ').') -Level WARN
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            continue
+        }
+        $log = $LogFile -replace '\.log$', '_repair.log'
+        $rc = Invoke-Msi -Arguments (Get-ZmRepairArguments -Msi $path -Log $log)
+        $ok = ($rc -eq '0' -or $rc -eq '3010')
+        Write-Log ('    Repair exit ' + $(if ($rc) { $rc } else { '(blank)' }) + ': ' + (Get-ZmMsiExitMeaning -Code $rc) + ' (log: ' + $log + ')') -Level $(if ($ok) { 'INFO' } else { 'ERROR' })
+        return $ok
+    }
+    Write-Log ('    No installer for ' + $Product.Name + ' ' + $Product.Version + ' was found on cdn.zoom.us (patches 0-' + $MaxSourcePatch + ').') -Level ERROR
+    return $false
 }
 
 function Get-InstallerCandidate {
@@ -717,7 +900,15 @@ switch ($plan) {
     'Install' {
         $from = $(if ($machineItem) { $machineItem.Version.Text } else { 'none' })
         Write-Log ('  ' + $from + ' -> ' + $msi.Version.Text)
+        $repairs = @()
+        foreach ($pr in @(Get-ZmMsiProducts)) {
+            $prVer = ConvertTo-ZmVersion -Text $pr.Version
+            if ($prVer -and (Compare-ZmVersion $prVer $target) -ge 0) { continue }
+            $why = Test-ZmNeedsRepair -ExeExists (Test-Path -LiteralPath ($pr.Dir + '\Zoom.exe')) -CacheExists ([bool]($pr.LocalPackage -and (Test-Path -LiteralPath $pr.LocalPackage)))
+            if ($why) { $repairs += [pscustomobject]@{ Product = $pr; Reason = $why } }
+        }
         if ($DryRun) {
+            foreach ($r in $repairs) { Write-Log ('  [DRYRUN] would first repair ' + $r.Product.Name + ' ' + $r.Product.Version + ' (' + $r.Reason + ') from its original installer.') }
             Write-Log '  [DRYRUN] would close Zoom and run msiexec.'
         } else {
             $signedIn = Get-SignedInUsers
@@ -728,10 +919,18 @@ switch ($plan) {
                 Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
             }
             if ($procs.Count -gt 0) { Start-Sleep -Seconds 3 }
-            $log = $LogFile -replace '\.log$', '_msiexec.log'
-            $rc = Invoke-Msi -Arguments (Get-ZmMachineArguments -Msi $msi.Path -Log $log)
-            Write-Log ('    msiexec exit ' + $(if ($rc) { $rc } else { '(blank)' }) + ': ' + (Get-ZmMsiExitMeaning -Code $rc) + ' (log: ' + $log + ')') -Level $(if ($rc -eq '0' -or $rc -eq '3010') { 'INFO' } else { 'WARN' })
-            if ($rc -eq '3010') { $machineResult = 'Reboot' } elseif ($rc -ne '0') { $machineResult = 'Failed' }
+            foreach ($r in $repairs) {
+                if (-not (Repair-ZmProduct -Product $r.Product -Reason $r.Reason)) { $machineResult = 'Failed' }
+            }
+            if ($machineResult -eq 'Failed') {
+                Write-Log '  Not upgrading: it would fail the same way. Repair or remove the old Zoom registration by hand (see docs/SCRIPT-ARGUMENTS.md).' -Level ERROR
+            } else {
+                $log = $LogFile -replace '\.log$', '_msiexec.log'
+                $rc = Invoke-Msi -Arguments (Get-ZmMachineArguments -Msi $msi.Path -Log $log)
+                Write-Log ('    msiexec exit ' + $(if ($rc) { $rc } else { '(blank)' }) + ': ' + (Get-ZmMsiExitMeaning -Code $rc) + ' (log: ' + $log + ')') -Level $(if ($rc -eq '0' -or $rc -eq '3010') { 'INFO' } else { 'WARN' })
+                if ($rc -eq '3010') { $machineResult = 'Reboot' } elseif ($rc -ne '0') { $machineResult = 'Failed' }
+            }
+            Remove-Item -LiteralPath ($StageDir + '\repair') -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
     default { throw ('Unhandled plan ' + $plan) }

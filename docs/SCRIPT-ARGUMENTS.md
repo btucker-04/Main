@@ -480,13 +480,19 @@ The MSI is cached as `C:\ProgramData\CompoSecure\Zoom\ZoomInstallerFull_<version
 The x64 MSI shares its UpgradeCode with the 32-bit MSI, so it replaces a 32-bit copy in `Program Files (x86)`. The 32-bit line ended at 6.6.x, so 32-bit Windows has no fixed build (exit `2`).
 
 - **Machine-wide copy** (`C:\Program Files\Zoom\bin`, Tenable's usual path): `msiexec /i … /qn /norestart` as SYSTEM. The install is deferred while a meeting is in progress (`CptHost.exe` running) unless `-ForceClose`. An open Zoom with no meeting is closed first and reopened for its user afterwards.
+- **Broken machine-wide copy:** a Zoom Workplace MSI can still be registered after its program files are gone. On CSLT-217 on 2026-12-17 only sounds and license files were left in `bin`. Tenable reads that registration, so it keeps reporting the old version. The script counts such a registration as an old machine-wide copy. The upgrade has to uninstall the old MSI first. That fails with Error 1714 / System Error 1612 when the old copy's `Zoom.exe` or its cached MSI in `C:\Windows\Installer` is missing. So before upgrading, the script repairs the old copy (`msiexec /fvomus`) using that build's own MSI from `cdn.zoom.us/prod/<major.minor.patch.build>/`. The registration has no patch number, so the script tries patches 0–15, starting with any version found in the registered package name. Windows accepts the file only under the name it registered (for example `359321-ZoomInstallerFull_7.0.5.38856_x64.msi`) and only if its product and package codes match. If no matching MSI is found or the repair fails, the script skips the upgrade and exits `1`.
+  - **Manual equivalent:**
+    1. Download the old build's MSI.
+    2. Save it under the registered `PackageName`, read from `HKLM\SOFTWARE\Classes\Installer\Products\<packed product code>\SourceList`.
+    3. Run `msiexec /fvomus <that file> /qn`.
+    4. Install the new MSI.
 - **Per-user copy** (`C:\Users\<user>\AppData\Roaming\Zoom\bin`): SYSTEM cannot upgrade it, and Zoom updates it itself when the user opens Zoom. Once the machine-wide copy is verified current, an older per-user copy that is not running is removed. The script deletes its `bin` folder and the `ZoomUMX` Add/Remove entry, and keeps the user's data. With no machine-wide copy, per-user copies are only reported, unless `-InstallMachineWide`.
 
 Exit codes:
 - `0`: every copy is current, or Zoom is not installed.
 - `3010`: updated; reboot to finish.
 - `2`: a copy is still old. The cause is a meeting in progress, a per-user copy that is running or kept, 32-bit Windows, or a staged MSI used while the latest version could not be confirmed online. Re-run to confirm.
-- `1`: no usable installer, or msiexec failed.
+- `1`: no usable installer, msiexec failed, or a broken old copy could not be repaired.
 
 EC success codes: `0,3010`. Logs: `C:\Logs\CompoSecure\Zoom_<timestamp>.log`, plus `Zoom_<timestamp>_msiexec.log` beside it.
 
