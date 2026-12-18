@@ -124,6 +124,16 @@ function Test-RunValueInFolder {
     return ($Data.Replace([string][char]34, '').ToLowerInvariant().Contains($f.ToLowerInvariant()))
 }
 
+function Select-ProcessesInFolder {
+    # Processes (Id, Name, Path) whose executable is inside a folder being
+    # deleted. CWA 2603 runs helpers not in $CwaProcesses (crashpad_handler,
+    # AnalyticsSrv, ...) that lock the per-user ICA Client folder (CSPRLT-68).
+    param($Processes, [string]$Folder)
+    if (-not $Folder) { return @() }
+    $f = $Folder.TrimEnd('\') + '\'
+    return @($Processes | Where-Object { $_ -and $_.Path -and ('' + $_.Path).StartsWith($f, [StringComparison]::OrdinalIgnoreCase) })
+}
+
 function Get-InstallOutcome {
     param($ExitCode)
     if ($null -eq $ExitCode -or ('' + $ExitCode) -eq '') { return 'UNKNOWN' }
@@ -360,9 +370,24 @@ function Invoke-TrolleyUninstall {
     }
 }
 
+function Stop-ProcessesInFolder {
+    # Runs only after the open-session check, so no session is ended here
+    # unless -ForceClose was passed.
+    param([string]$Folder)
+    $all = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue |
+        ForEach-Object { [pscustomobject]@{ Id = [int]$_.ProcessId; Name = ('' + $_.Name); Path = ('' + $_.ExecutablePath) } })
+    $hit = @(Select-ProcessesInFolder -Processes $all -Folder $Folder)
+    foreach ($p in $hit) {
+        Write-Log ('  Closing ' + $p.Name + ' (PID ' + $p.Id + '), running from ' + $Folder)
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    }
+    if ($hit.Count -gt 0) { Start-Sleep -Seconds 2 }
+}
+
 function Remove-PathQuiet {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return }
+    Stop-ProcessesInFolder -Folder $Path
     try {
         Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
         Write-Log ('  Deleted ' + $Path)

@@ -266,7 +266,7 @@ Removes old Citrix Workspace app / Citrix Receiver copies that `Update-CitrixWor
 - **Leftover machine files with no machine uninstall entry:** `ICA Client`, `SelfServicePlugin` and `AuthManager` under `Program Files\Citrix`, plus the PluginPackages key. Other Citrix products are not touched.
 - **An old machine-wide install:** left for `Update-CitrixWorkspace.ps1` to upgrade (exit 2), unless `-IncludeMachineInstall` is passed.
 
-An open Citrix session defers the run (exit 2) unless `-ForceClose`. Citrix will not install machine-wide over a per-user install, so `-ReinstallMachineWide` removes the per-user copy first and then runs the staged `Update-CitrixWorkspace.ps1 -InstallIfMissing`.
+Before deleting any folder, the script closes every process running from inside it, whatever its name. Workspace 2603 runs helpers such as `crashpad_handler.exe` and `AnalyticsSrv.exe` that are not on its process list and lock the per-user `ICA Client` folder (CSPRLT-68, 2026-12-18). An open Citrix session defers the run (exit 2) unless `-ForceClose`. Citrix will not install machine-wide over a per-user install, so `-ReinstallMachineWide` removes the per-user copy first and then runs the staged `Update-CitrixWorkspace.ps1 -InstallIfMissing`.
 
 Dependency files: none for removal. With `-ReinstallMachineWide`, also stage `Update-CitrixWorkspace.ps1`, the CWA installers and optionally the .NET 10 x86 installer. Exit `0` = nothing old left, `3010` = reboot needed, `2` = deferred or old machine install left for the upgrade, `1` = failed or still present. Log: `C:\Logs\CompoSecure\CitrixWorkspaceLegacy_<timestamp>.log`.
 
