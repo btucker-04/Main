@@ -49,6 +49,20 @@ Assert-Eq (Test-RunValueInFolder -Data 'C:\Program Files (x86)\Citrix\ICA Client
 Assert-Eq (Test-RunValueInFolder -Data 'C:\Users\jdoe\AppData\Local\CitrixOther\x.exe' -Folder $dir) 'False' 'prefix is not enough'
 Assert-Eq (Test-RunValueInFolder -Data '' -Folder $dir) 'False' 'empty'
 
+# --- Processes locking a folder (CSPRLT-68, 2026-12-18) -----------------------
+# Could not delete C:\Users\ssenkarik\AppData\Local\Citrix\ICA Client: Access to the path 'crashpad_handler.exe' is denied.
+$ica = 'C:\Users\ssenkarik\AppData\Local\Citrix\ICA Client'
+$procs = @(
+    [pscustomobject]@{ Id = 11; Name = 'crashpad_handler.exe'; Path = 'C:\Users\ssenkarik\AppData\Local\Citrix\ICA Client\crashpad_handler.exe' },
+    [pscustomobject]@{ Id = 12; Name = 'AnalyticsSrv.exe'; Path = 'c:\users\SSENKARIK\appdata\local\citrix\ica client\AnalyticsSrv.exe' },
+    [pscustomobject]@{ Id = 13; Name = 'concentr.exe'; Path = 'C:\Program Files (x86)\Citrix\ICA Client\concentr.exe' },
+    [pscustomobject]@{ Id = 14; Name = 'x.exe'; Path = 'C:\Users\ssenkarik\AppData\Local\Citrix\ICA Client Old\x.exe' },
+    [pscustomobject]@{ Id = 15; Name = 'System'; Path = '' }
+)
+Assert-Eq ((Select-ProcessesInFolder -Processes $procs -Folder $ica | ForEach-Object { $_.Id }) -join ',') '11,12' 'helpers running from the folder, any name, case-insensitive'
+Assert-Eq ((Select-ProcessesInFolder -Processes $procs -Folder ($ica + '\') | ForEach-Object { $_.Id }) -join ',') '11,12' 'trailing backslash'
+Assert-Eq (@(Select-ProcessesInFolder -Processes $procs -Folder '').Count) 0 'no folder: nothing'
+
 # --- Outcomes ---------------------------------------------------------------
 Assert-Eq (Get-InstallOutcome -ExitCode 0) 'OK' '0'
 Assert-Eq (Get-InstallOutcome -ExitCode 3010) 'REBOOT' '3010'
