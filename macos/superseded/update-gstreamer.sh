@@ -7,6 +7,10 @@
 #              CVE-2026-52721, CVE-2026-52722
 # Platform   : macOS (bash 3.2 compatible) | Deploy: Mosyle (runs as root)
 #
+# SUPERSEDED by update-homebrew.sh, which upgrades every outdated formula
+# (gstreamer included) and then runs `brew cleanup`, removing the old Cellar
+# keg Tenable reads. Kept for reference/rollback only.
+#
 # Written for JRIEGEL-MAC (2026-09-14 Tenable group export):
 #   Path              : /opt/homebrew/Cellar/gstreamer/1.26.2
 #   Installed version : 1.26.2

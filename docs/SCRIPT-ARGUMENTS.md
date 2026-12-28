@@ -715,20 +715,6 @@ Updates Go (official tree + Homebrew; per-user managers report-only). Each insta
 | `GO_DL_URL` | `CFG_GO_DL_URL` (`include=all` catalog) | Catalog URL. Override only for an internal mirror. |
 | `GO_DL_JSON` | empty | Path to a cached catalog JSON (tests / air-gapped). When set to an existing file, the network fetch is skipped. |
 
-## update-gstreamer.sh
-Upgrades Homebrew GStreamer to >= 1.28.5 and removes leftover Cellar kegs (plugins 326245 / 326246). Reads **environment variables**, with an in-script `CONFIG` block for Mosyle.
-
-| Environment variable | CONFIG default | Description |
-|----------------------|----------------|-------------|
-| `DRY_RUN` | `CFG_DRY_RUN="0"` | Set `1` to report only; change nothing. |
-| `FORCE_CLOSE` | `CFG_FORCE_CLOSE="0"` | Set `1` to TERM `gst-launch` / `gst-play` helpers before replacing kegs. Default continues anyway. |
-| `NO_INSTALL` | `CFG_NO_INSTALL="0"` | Set `1` to skip `brew upgrade` and only do inventory + keg cleanup. Use after upgrading the keg by hand. |
-| `BREW_TIMEOUT` | `CFG_BREW_TIMEOUT="2700"` | Per-brew-step wall-clock limit in seconds; `0` disables. `gstreamer` bundles `gst-plugins-rs`, so a source build runs for hours — stopping on our own terms keeps the log and exit code meaningful instead of being killed by Mosyle. Remaining brew steps are skipped once one step hits the limit. |
-| `BREW_USER` | auto (console user, else `brew` owner) | Force the account `brew` runs as. `brew` refuses to run as root, and console-user detection has no answer at the login window. |
-| `BREW_PREFIX` | auto `/opt/homebrew` or `/usr/local` | Override Homebrew prefix (tests). |
-
-Each `brew` invocation streams to its own `/var/log/composecure/gstreamer_brew_<step>.log`, so a killed run still shows how far brew got.
-
 ## get-mac-reboot-reason.sh
 Read-only diagnostic explaining the last restart. Reads one **environment variable**.
 
@@ -892,10 +878,11 @@ Removes Apple Pages (`com.apple.iWork.Pages`) app bundles, e.g. Tenable plugin 2
 | `KEEP_FROM_VERSION` | `CFG_KEEP_FROM_VERSION=""` | Empty = remove every Apple Pages copy. Set e.g. `15.1` to keep copies at or above that version and remove only older ones. |
 
 ## macos/superseded/*
-Retained for reference/rollback; prefer the replacements noted in each header (the Ruby-gem scripts are superseded by `remediate-ruby-gem.sh`; `update-photoshop.sh` by `update-adobe-rum.sh`).
+Retained for reference/rollback; prefer the replacements noted in each header (the Ruby-gem scripts are superseded by `remediate-ruby-gem.sh`; `update-photoshop.sh` by `update-adobe-rum.sh`; `update-gstreamer.sh` by `update-homebrew.sh`).
 
 - `superseded/ruby-netimap-cellar-cleanup.sh` — **No arguments** (thresholds are in-script constants).
 - `superseded/ruby-netimap-update.sh` — **No arguments** (thresholds are in-script constants).
 - `superseded/remediate-rexml.sh` — **No arguments** (self-escalates via `sudo`; fixed version is a constant).
 - `superseded/cleanup-rexml-gemspec.sh` — **No arguments** (self-escalates via `sudo`; fixed version is a constant).
 - `superseded/update-photoshop.sh` — reads **environment variables** `FORCE_CLOSE` (default `0`, quit a running Photoshop) and `NO_FALLBACK` (default `0`, keep the run Photoshop-only instead of retrying `RUM` unfiltered).
+- `superseded/update-gstreamer.sh` — reads **environment variables** `DRY_RUN`, `FORCE_CLOSE`, `NO_INSTALL`, `BREW_TIMEOUT`, `BREW_USER` and `BREW_PREFIX`; see its `CONFIG` block.
