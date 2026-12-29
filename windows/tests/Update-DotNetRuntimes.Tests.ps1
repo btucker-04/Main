@@ -605,6 +605,45 @@ try {
     Remove-Item Function:\Get-ItemProperty, Function:\Invoke-Msi, Function:\Get-MuxerChecks, Function:\Install-Runtime -ErrorAction SilentlyContinue
 }
 
+# --- Phase 4 scan: Citrix installer cache leftovers (CSPC-049 / CSPC-050) -----
+# Verbatim from CSPC-050 Phase 4: C:\Program Files (x86)\Citrix\Ctx-34FC58C7-AA98-4263-B214-741E3E7901DF\CWAInstaller.runtimeconfig.json
+Assert-True (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\Ctx-34FC58C7-AA98-4263-B214-741E3E7901DF\CWAInstaller.runtimeconfig.json') 'CSPC-050: Ctx-<GUID> installer cache is not a blocker'
+Assert-True (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\Citrix Workspace 2511\CWAInstaller.runtimeconfig.json') 'Citrix Workspace 2511 installer cache'
+Assert-True (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\Citrix Workspace 26.3.20.31\CWAInstaller.runtimeconfig.json') 'Citrix Workspace 26.3.20.31 installer cache'
+Assert-True (-not (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\ICA Client\CWAInstaller.runtimeconfig.json')) 'ICA Client is not an installer cache'
+Assert-True (-not (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\Ctx-34FC58C7-AA98-4263-B214-741E3E7901DF\Other.runtimeconfig.json')) 'only CWAInstaller.runtimeconfig.json in a cache folder'
+Assert-True (-not (Test-CitrixInstallerCacheConfig -RelativePath '\Vendor\CWAInstaller.runtimeconfig.json')) 'CWAInstaller outside Citrix still counts'
+
+$fx = Join-Path ([IO.Path]::GetTempPath()) ('dotnet-pins-' + [guid]::NewGuid().ToString('N'))
+$cfg8 = '{"runtimeOptions":{"tfm":"net8.0","framework":{"name":"Microsoft.NETCore.App","version":"8.0.0"}}}'
+$fixtureFiles = @(
+    'Program Files (x86)/Citrix/Ctx-34FC58C7-AA98-4263-B214-741E3E7901DF/CWAInstaller.runtimeconfig.json',
+    'Program Files (x86)/Citrix/Citrix Workspace 2511/CWAInstaller.runtimeconfig.json',
+    'Program Files (x86)/Citrix/ICA Client/SelfServicePlugin/SelfService.runtimeconfig.json',
+    'Program Files/Vendor/CWAInstaller.runtimeconfig.json',
+    'ProgramData/Citrix/Citrix Workspace 2511/CWAInstaller.runtimeconfig.json'
+)
+$mappedC = $false
+try {
+    foreach ($f in $fixtureFiles) {
+        $full = Join-Path $fx $f
+        New-Item -ItemType Directory -Path (Split-Path -Parent $full) -Force | Out-Null
+        Set-Content -LiteralPath $full -Value $cfg8
+    }
+    # Off Windows, the scan's C:\ roots need a C: drive; map it to the fixture.
+    if (-not (Get-PSDrive -Name C -ErrorAction SilentlyContinue)) { New-PSDrive -Name C -PSProvider FileSystem -Root $fx -Scope Global | Out-Null; $mappedC = $true }
+    $pins = @(Find-RuntimeConfigPins -Major 8 | ForEach-Object { ($_ -replace '\\', '/').Substring($fx.Length) } | Sort-Object)
+    Assert-Eq $pins.Count 3 'fixture: three apps still block'
+    Assert-True ($pins -notcontains '/Program Files (x86)/Citrix/Ctx-34FC58C7-AA98-4263-B214-741E3E7901DF/CWAInstaller.runtimeconfig.json') 'fixture: Ctx-<GUID> skipped'
+    Assert-True ($pins -notcontains '/Program Files (x86)/Citrix/Citrix Workspace 2511/CWAInstaller.runtimeconfig.json') 'fixture: Citrix Workspace 2511 skipped'
+    Assert-True ($pins -contains '/Program Files (x86)/Citrix/ICA Client/SelfServicePlugin/SelfService.runtimeconfig.json') 'fixture: ICA Client file still blocks'
+    Assert-True ($pins -contains '/Program Files/Vendor/CWAInstaller.runtimeconfig.json') 'fixture: CWAInstaller outside Citrix still blocks'
+    Assert-True ($pins -contains '/ProgramData/Citrix/Citrix Workspace 2511/CWAInstaller.runtimeconfig.json') 'fixture: cache shape outside Program Files still blocks'
+} finally {
+    if ($mappedC) { Remove-PSDrive -Name C -Scope Global }
+    Remove-Item -LiteralPath $fx -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 if ($failed -gt 0) {
     Write-Host "`n$failed test(s) failed"
     exit 1

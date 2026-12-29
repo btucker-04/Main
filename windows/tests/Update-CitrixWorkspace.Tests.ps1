@@ -164,6 +164,59 @@ Assert-Eq (Get-RuntimeConfigNet8Need -Json $net10) '' 'net10 app'
 Assert-Eq (Get-RuntimeConfigNet8Need -Json 'not json') '' 'unparseable file ignored'
 Assert-Eq (Get-RuntimeConfigNet8Need -Json '{}') '' 'no runtimeOptions'
 
+# --- Citrix installer cache (CSPC-049, 2026-12: CWA 2610 x64 installed) ------
+# Verbatim: needs .NET 8: C:\Program Files (x86)\Citrix\Ctx-9593E7B1-ED9A-4524-8A40-9007BB644303\CWAInstaller.runtimeconfig.json  [Microsoft.NETCore.App 8.0.0, x86]
+Assert-Eq (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\Ctx-9593E7B1-ED9A-4524-8A40-9007BB644303\CWAInstaller.runtimeconfig.json') 'True' 'CSPC-049: Ctx-<GUID> installer cache is not a blocker'
+Assert-Eq (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\Ctx-34FC58C7-AA98-4263-B214-741E3E7901DF\CWAInstaller.runtimeconfig.json') 'True' 'CSPC-050: Ctx-<GUID> installer cache'
+Assert-Eq (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\Citrix Workspace 2511\CWAInstaller.runtimeconfig.json') 'True' 'Citrix Workspace 2511 installer cache'
+Assert-Eq (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\Citrix Workspace 26.3.20.31\CWAInstaller.runtimeconfig.json') 'True' 'Citrix Workspace 26.3.20.31 installer cache'
+Assert-Eq (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\ICA Client\CWAInstaller.runtimeconfig.json') 'False' 'ICA Client is not an installer cache'
+Assert-Eq (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\ICA Client\SelfServicePlugin\SelfService.runtimeconfig.json') 'False' 'ICA Client app still counts'
+Assert-Eq (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\Ctx-9593E7B1-ED9A-4524-8A40-9007BB644303\Other.runtimeconfig.json') 'False' 'only CWAInstaller.runtimeconfig.json in a cache folder'
+Assert-Eq (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\Ctx-9593E7B1-ED9A-4524-8A40-9007BB644303\sub\CWAInstaller.runtimeconfig.json') 'False' 'only directly in the cache folder'
+Assert-Eq (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\Ctx-notaguid\CWAInstaller.runtimeconfig.json') 'False' 'Ctx- without a GUID'
+Assert-Eq (Test-CitrixInstallerCacheConfig -RelativePath '\Citrix\Citrix Workspace Inside\CWAInstaller.runtimeconfig.json') 'False' 'Citrix Workspace without a version'
+Assert-Eq (Test-CitrixInstallerCacheConfig -RelativePath '\Vendor\CWAInstaller.runtimeconfig.json') 'False' 'CWAInstaller outside Citrix still counts'
+Assert-Eq (Test-CitrixInstallerCacheConfig -RelativePath '\Vendor\Citrix\Citrix Workspace 2511\CWAInstaller.runtimeconfig.json') 'False' 'Citrix folder not directly under Program Files'
+
+# Find-Net8Apps on a fixture Program Files tree.
+$fx = Join-Path ([IO.Path]::GetTempPath()) ('cwa-net8-' + [guid]::NewGuid().ToString('N'))
+$pf = Join-Path $fx 'Program Files'
+$pf86 = Join-Path $fx 'Program Files (x86)'
+$cfg8 = '{"runtimeOptions":{"tfm":"net8.0","framework":{"name":"Microsoft.NETCore.App","version":"8.0.0"}}}'
+$fixtureFiles = @(
+    (Join-Path $pf86 'Citrix/Ctx-9593E7B1-ED9A-4524-8A40-9007BB644303/CWAInstaller.runtimeconfig.json'),
+    (Join-Path $pf86 'Citrix/Citrix Workspace 2511/CWAInstaller.runtimeconfig.json'),
+    (Join-Path $pf86 'Citrix/ICA Client/SelfServicePlugin/SelfService.runtimeconfig.json'),
+    (Join-Path $pf 'Vendor/CWAInstaller.runtimeconfig.json')
+)
+$mappedC = $false
+$oldPf = $env:ProgramFiles; $oldPf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+try {
+    foreach ($f in $fixtureFiles) {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $f) -Force | Out-Null
+        Set-Content -LiteralPath $f -Value $cfg8
+    }
+    # Off Windows, C:\Users needs a C: drive; map it to the empty fixture root.
+    New-Item -ItemType Directory -Path (Join-Path $fx 'drive') -Force | Out-Null
+    if (-not (Get-PSDrive -Name C -ErrorAction SilentlyContinue)) { New-PSDrive -Name C -PSProvider FileSystem -Root (Join-Path $fx 'drive') -Scope Global | Out-Null; $mappedC = $true }
+    $env:ProgramFiles = $pf
+    [Environment]::SetEnvironmentVariable('ProgramFiles(x86)', $pf86)
+    $found = @(Find-Net8Apps)
+    $nb = @{}
+    foreach ($a in $found) { $nb[(($a.Path -replace '\\', '/').Substring($fx.Length))] = $a.NonBlocker }
+    Assert-Eq $found.Count 4 'fixture: every net8 runtimeconfig found'
+    Assert-Eq $nb['/Program Files (x86)/Citrix/Ctx-9593E7B1-ED9A-4524-8A40-9007BB644303/CWAInstaller.runtimeconfig.json'] 'Citrix installer cache' 'fixture: Ctx-<GUID> skipped'
+    Assert-Eq $nb['/Program Files (x86)/Citrix/Citrix Workspace 2511/CWAInstaller.runtimeconfig.json'] 'Citrix installer cache' 'fixture: Citrix Workspace 2511 skipped'
+    Assert-Eq $nb['/Program Files (x86)/Citrix/ICA Client/SelfServicePlugin/SelfService.runtimeconfig.json'] '' 'fixture: ICA Client file still blocks'
+    Assert-Eq $nb['/Program Files/Vendor/CWAInstaller.runtimeconfig.json'] '' 'fixture: CWAInstaller outside the cache folders still blocks'
+} finally {
+    $env:ProgramFiles = $oldPf
+    [Environment]::SetEnvironmentVariable('ProgramFiles(x86)', $oldPf86)
+    if ($mappedC) { Remove-PSDrive -Name C -Scope Global }
+    Remove-Item -LiteralPath $fx -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # --- .NET 8 blockers ---------------------------------------------------------
 $b = @(Get-DotNet8Blockers -CwaVersion ([version]'26.7.0.50') -CwaInstalled $true -HasDotNet10Desktop $true -Net8Apps @())
 Assert-Eq $b.Count 0 'CWA 2607 + .NET 10 + no apps -> ready'
