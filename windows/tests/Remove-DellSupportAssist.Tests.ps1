@@ -103,8 +103,9 @@ $comps = @(
     [pscustomobject]@{ Product = '{11111111-2222-3333-4444-555555555555}'; Path = $diag + '\Dell.TechHub.Diagnostics.SubAgent.exe' },
     [pscustomobject]@{ Product = '{900D0BCD-0B86-4DAA-B639-89BE70449569}'; Path = 'C:\Program Files\Dell\SARemediation\plugin\OSRecovery\Dell.OSRecovery.dll' }
 )
-Assert-Eq ((Get-OwnerCodesForFile -File ($diag + '\Battery\BatteryDiagnosticWrapper.runtimeconfig.json') -Root 'C:\Program Files\Dell' -Components $comps) -join ',') '{11111111-2222-3333-4444-555555555555}' 'file owner found by walking up'
-Assert-Eq (@(Get-OwnerCodesForFile -File 'C:\Program Files\Dell\Other\x.runtimeconfig.json' -Root 'C:\Program Files\Dell' -Components $comps).Count) 0 'no owner above the Dell root'
+Assert-Eq ((Get-OwnerCodesUp -Folder ($diag + '\Battery') -Root 'C:\Program Files\Dell' -Components $comps) -join ',') '{11111111-2222-3333-4444-555555555555}' 'file owner found by walking up'
+Assert-Eq (@(Get-OwnerCodesUp -Folder 'C:\Program Files\Dell\Other' -Root 'C:\Program Files\Dell' -Components $comps).Count) 0 'no owner above the Dell root'
+Assert-Eq (Get-ParentFolder 'C:\Program Files\Dell\TechHub\Dell.TechHub.runtimeconfig.json') 'C:\Program Files\Dell\TechHub' 'parent folder'
 $entries = @(
     [pscustomobject]@{ DisplayName = 'Dell SupportAssist'; Publisher = 'Dell Inc.'; KeyName = '{A73D9A16-C22B-4A2C-8D70-AFFDD50E2A72}'; UninstallString = 'MsiExec.exe /X{A73D9A16-C22B-4A2C-8D70-AFFDD50E2A72}'; InstallLocation = '' },
     [pscustomobject]@{ DisplayName = 'Dell Core Services'; Publisher = 'Dell Inc.'; KeyName = '{11111111-2222-3333-4444-555555555555}'; UninstallString = 'MsiExec.exe /X{11111111-2222-3333-4444-555555555555}'; InstallLocation = '' },
@@ -137,6 +138,114 @@ Assert-Eq ($r.Remains.ToString() + '|' + $r.Reason) 'True|owned by Dell Optimize
 Assert-Eq (Get-Net8ConfigFate -Owners @() -InDeletedFolder $true -AfterRun $false).Remains 'False' 'orphan in a deleted folder goes'
 Assert-Eq (Get-Net8ConfigFate -Owners @() -InDeletedFolder $false -AfterRun $false).Reason 'no installed product owns it; delete it by hand' 'orphan elsewhere needs a human'
 Assert-Eq (Get-Net8ConfigFate -Owners @($gone) -InDeletedFolder $true -AfterRun $true).Remains 'True' 'after the run, a file still on disk remains'
+$r = Get-Net8ConfigFate -Owners @() -InDeletedFolder $false -AfterRun $false -LeftoverDeletable $true
+Assert-Eq ($r.Remains.ToString() + '|' + $r.Reason) 'False|no installed product owns it; its folder is deleted in step 4b' 'planned: unowned file goes in step 4b'
+$installed = [pscustomobject]@{ Entry = [pscustomobject]@{ DisplayName = 'Dell Digital Delivery' }; Action = 'Installed' }
+Assert-Eq (Get-Net8ConfigFate -Owners @($installed) -InDeletedFolder $false -AfterRun $false -LeftoverDeletable $true).Reason 'owned by Dell Digital Delivery (Installed), not removed' 'other installed Dell product keeps its file'
+
+# --- CSLT-139: leftover Dell .NET 8 folders (step 4b) ---------------------------
+# Step 5 on CSLT-139 after the SupportAssist PC Analytics MSI exited 0 and
+# DTP\DiagnosticsSubAgent was deleted: 8 runtimeconfigs, exit 2.
+$dell = 'C:\Program Files\Dell'
+$pca = '{C0FFEE00-1111-2222-3333-444455556666}'
+$dcuCode = '{5669AB71-1302-4412-8DA1-CB69CD7B7324}'
+$osrCode = '{900D0BCD-0B86-4DAA-B639-89BE70449569}'
+$csCode = '{11111111-2222-3333-4444-555555555555}'
+$cslt139Files = @(
+    ($dell + '\DTP\AnalyticsSubAgent\Dell.TechHub.Analytics.SubAgent.runtimeconfig.json'),
+    ($dell + '\DTP\DataManagerSubAgent\Dell.TechHub.DataManager.SubAgent.runtimeconfig.json'),
+    ($dell + '\DTP\InstrumentationSubAgent\Dell.TechHub.Instrumentation.SubAgent.runtimeconfig.json'),
+    ($dell + '\DTP\InstrumentationSubAgent\Dell.TechHub.Instrumentation.UserProcess.runtimeconfig.json'),
+    ($dell + '\TechHub\Dell.CoreServices.Client.runtimeconfig.json'),
+    ($dell + '\TechHub\Dell.TechHub.runtimeconfig.json'),
+    ($dell + '\Dell Connected Service Delivery\SubAgent\Dell.CSD.SubAgent.runtimeconfig.json'),
+    ($dell + '\MyDell\Manager\Dell.UCA.Manager.runtimeconfig.json')
+)
+$leftDirs = @($cslt139Files | ForEach-Object { Get-ParentFolder $_ } | Select-Object -Unique)
+Assert-Eq $leftDirs.Count 6 'CSLT-139: 8 files in 6 folders'
+$compsBefore = @(
+    [pscustomobject]@{ Product = $pca; Path = $dell + '\DTP\AnalyticsSubAgent\Dell.TechHub.Analytics.SubAgent.exe' },
+    [pscustomobject]@{ Product = $pca; Path = $dell + '\DTP\DataManagerSubAgent\Dell.TechHub.DataManager.SubAgent.exe' },
+    [pscustomobject]@{ Product = $pca; Path = $dell + '\DTP\InstrumentationSubAgent\Dell.TechHub.Instrumentation.SubAgent.exe' },
+    [pscustomobject]@{ Product = $pca; Path = $dell + '\TechHub\Dell.TechHub.exe' },
+    [pscustomobject]@{ Product = $pca; Path = $diag + '\Dell.TechHub.Diagnostics.SubAgent.exe' },
+    [pscustomobject]@{ Product = $osrCode; Path = $dell + '\SARemediation\plugin\OSRecovery\Dell.OSRecovery.dll' }
+)
+$compsAfter = @($compsBefore | Where-Object { $_.Product -ne $pca })
+$pcaEntry = [pscustomobject]@{ DisplayName = 'Dell SupportAssist PC Analytics'; Publisher = 'Dell Inc.'; KeyName = $pca; View = 'Registry64'; UninstallString = 'MsiExec.exe /X' + $pca; InstallLocation = '' }
+$dcuEntry = [pscustomobject]@{ DisplayName = 'Dell Command | Update'; Publisher = 'Dell Inc.'; KeyName = $dcuCode; View = 'Registry64'; UninstallString = 'MsiExec.exe /X' + $dcuCode; InstallLocation = $dell + '\CommandUpdate\' }
+$osrEntry = [pscustomobject]@{ DisplayName = $osr; Publisher = 'Dell Inc.'; KeyName = $osrCode; View = 'Registry64'; UninstallString = 'MsiExec.exe /X' + $osrCode; InstallLocation = '' }
+$arpBefore = @($pcaEntry, $dcuEntry, $osrEntry)
+$arpAfter = @($dcuEntry, $osrEntry)
+$planBefore = @(Get-DellPlan -Entries $arpBefore -Folders $folders -Components $compsBefore -Roots $roots -IncludeOSRecovery $false)
+$planAfter = @(Get-DellPlan -Entries $arpAfter -Folders $folders -Components $compsAfter -Roots $roots -IncludeOSRecovery $false)
+$decisions = @(foreach ($d in $leftDirs) {
+        $b = @(Get-FolderOwners -Folder $d -Root $dell -Plan $planBefore -Arp $arpBefore -Components $compsBefore -Roots $roots)
+        $n = @(Get-FolderOwners -Folder $d -Root $dell -Plan $planAfter -Arp $arpAfter -Components $compsAfter -Roots $roots)
+        Get-LeftoverDecision -Folder $d -Roots $roots -TargetFolders $folders -OwnersNow $n -OwnersBefore $b
+    })
+Assert-Eq (($decisions | ForEach-Object { $_.Kind }) -join ',') 'Predicted,Predicted,Predicted,Predicted,Unowned,Unowned' 'CSLT-139: 4 left behind by PC Analytics, 2 already unowned'
+Assert-Eq $decisions[0].Reason 'left behind by Dell SupportAssist PC Analytics' 'predicted-leftover reason names the uninstalled product'
+Assert-Eq $decisions[5].Reason 'no installed product owns it' 'unowned reason'
+Assert-Eq (@(Select-LeftoverDeletions -Decisions $decisions).Count) 6 'CSLT-139: all 6 folders deleted'
+$dry = @(Get-FolderOwners -Folder ($dell + '\TechHub') -Root $dell -Plan $planBefore -Arp $arpBefore -Components $compsBefore -Roots $roots)
+$d = Get-LeftoverDecision -Folder ($dell + '\TechHub') -Roots $roots -TargetFolders $folders -OwnersNow @($dry | Where-Object { $_.Action -ne 'Remove' }) -OwnersBefore $dry
+Assert-Eq ($d.Delete.ToString() + '|' + $d.Kind) 'True|Predicted' 'dry run: owner being removed counts as gone'
+$stillThere = @(Get-FolderOwners -Folder ($dell + '\TechHub') -Root $dell -Plan $planBefore -Arp $arpBefore -Components $compsBefore -Roots $roots)
+$d = Get-LeftoverDecision -Folder ($dell + '\TechHub') -Roots $roots -TargetFolders $folders -OwnersNow $stillThere -OwnersBefore $stillThere
+Assert-Eq ($d.Delete.ToString() + '|' + $d.Reason) 'False|owned by Dell SupportAssist PC Analytics (still installed)' 'uninstall failed: folder kept while its owner is registered'
+
+# Owned folders are never selected.
+$dcuDir = $dell + '\CommandUpdate'
+$n = @(Get-FolderOwners -Folder $dcuDir -Root $dell -Plan $planAfter -Arp $arpAfter -Components $compsAfter -Roots $roots)
+$d = Get-LeftoverDecision -Folder $dcuDir -Roots $roots -TargetFolders $folders -OwnersNow $n -OwnersBefore $n
+Assert-Eq ($d.Delete.ToString() + '|' + $d.Reason) 'False|owned by Dell Command | Update (Protected)' 'Dell Command | Update folder (InstallLocation) kept'
+$osrDir = $dell + '\SARemediation\plugin\OSRecovery'
+$n = @(Get-FolderOwners -Folder $osrDir -Root $dell -Plan $planAfter -Arp $arpAfter -Components $compsAfter -Roots $roots)
+$d = Get-LeftoverDecision -Folder $osrDir -Roots $roots -TargetFolders $folders -OwnersNow $n -OwnersBefore $n
+Assert-Eq ($d.Delete.ToString() + '|' + $d.Reason) ('False|owned by ' + $osr + ' (Keep)') 'kept OS Recovery Plugin folder kept'
+$osrSub = $dell + '\SARemediation\plugin\OSRecovery\Tools'
+$d = Get-LeftoverDecision -Folder $osrSub -Roots $roots -TargetFolders $folders -OwnersNow @(Get-FolderOwners -Folder $osrSub -Root $dell -Plan $planAfter -Arp $arpAfter -Components $compsAfter -Roots $roots) -OwnersBefore @()
+Assert-Eq $d.Kind 'Kept' 'subfolder of a kept product (component one level up) kept'
+$d = Get-LeftoverDecision -Folder $dcuDir -Roots $roots -TargetFolders $folders -OwnersNow @(Get-FolderOwners -Folder $dcuDir -Root $dell -Plan $planAfter -Arp @() -Components @([pscustomobject]@{ Product = $dcuCode; Path = $dcuDir + '\dcu-cli.exe' }) -Roots $roots) -OwnersBefore @()
+Assert-Eq ($d.Delete.ToString() + '|' + $d.Reason) ('False|owned by Windows Installer product ' + $dcuCode + ' (Installed)') 'MSI product with no Dell ARP entry still owns its folder'
+$ddd = [pscustomobject]@{ DisplayName = 'Dell Digital Delivery Services'; Publisher = 'Dell Inc.'; KeyName = 'DDD'; View = 'Registry32'; UninstallString = ''; InstallLocation = $dell + '\Dell Digital Delivery Services' }
+$d = Get-LeftoverDecision -Folder ($dell + '\Dell Digital Delivery Services') -Roots $roots -TargetFolders $folders -OwnersNow @(Get-FolderOwners -Folder ($dell + '\Dell Digital Delivery Services') -Root $dell -Plan $planAfter -Arp @($ddd) -Components @() -Roots $roots) -OwnersBefore @()
+Assert-Eq ($d.Delete.ToString() + '|' + $d.Reason) 'False|owned by Dell Digital Delivery Services (Installed)' 'other Dell product outside the plan keeps its folder (InstallLocation)'
+$d = Get-LeftoverDecision -Folder ($dell + '\Parent') -Roots $roots -TargetFolders $folders -OwnersNow @(Get-FolderOwners -Folder ($dell + '\Parent') -Root $dell -Plan @() -Arp @([pscustomobject]@{ DisplayName = 'Dell X'; Publisher = 'Dell Inc.'; KeyName = 'X'; UninstallString = ''; InstallLocation = $dell + '\Parent\Child' }) -Components @() -Roots $roots) -OwnersBefore @()
+Assert-Eq $d.Kind 'Kept' 'folder holding an installed product folder is kept'
+# Core Services held because Dell Optimizer is installed: its DTP subagent stays.
+$csEntry = [pscustomobject]@{ DisplayName = 'Dell Core Services'; Publisher = 'Dell Inc.'; KeyName = $csCode; View = 'Registry64'; UninstallString = 'MsiExec.exe /X' + $csCode; InstallLocation = '' }
+$optEntry = [pscustomobject]@{ DisplayName = 'Dell Optimizer'; Publisher = 'Dell Inc.'; KeyName = 'Opt'; View = 'Registry64'; UninstallString = ''; InstallLocation = '' }
+$csComps = @([pscustomobject]@{ Product = $csCode; Path = $diag + '\Dell.TechHub.Diagnostics.SubAgent.exe' }, [pscustomobject]@{ Product = $csCode; Path = $dell + '\DTP\InstrumentationSubAgent\Dell.TechHub.Instrumentation.SubAgent.exe' })
+$csPlan = @(Get-DellPlan -Entries @($csEntry, $optEntry) -Folders $folders -Components $csComps -Roots $roots -IncludeOSRecovery $false)
+$inst = $dell + '\DTP\InstrumentationSubAgent'
+$o = @(Get-FolderOwners -Folder $inst -Root $dell -Plan $csPlan -Arp @($csEntry, $optEntry) -Components $csComps -Roots $roots)
+$d = Get-LeftoverDecision -Folder $inst -Roots $roots -TargetFolders $folders -OwnersNow $o -OwnersBefore $o
+Assert-Eq ($d.Delete.ToString() + '|' + $d.Reason) 'False|owned by Dell Core Services (Hold)' 'held Core Services keeps its DTP subagent'
+$ana = $dell + '\DTP\AnalyticsSubAgent'
+$o = @(Get-FolderOwners -Folder $ana -Root $dell -Plan $csPlan -Arp @($csEntry, $optEntry) -Components $csComps -Roots $roots)
+Assert-Eq (Get-LeftoverDecision -Folder $ana -Roots $roots -TargetFolders $folders -OwnersNow $o -OwnersBefore $o).Kind 'Kept' 'held Core Services files elsewhere in DTP keep a sibling subagent'
+
+# Path guards.
+foreach ($p in @('C:\Program Files\Dell', 'C:\Program Files\Dell\', 'c:\program files\dell\dtp', 'C:\Program Files (x86)\Dell\DTP\', 'C:\Program Files', 'C:\', '',
+        'C:\Program Files\Dell\TechHub\..', 'C:\Program Files\Dell\..\Microsoft', 'C:\Program Files\DellX\SubAgent', 'C:\Windows\Dell\TechHub', 'C:\Program Files\Dell\*')) {
+    Assert-Eq (Test-SafeLeftoverPath -Path $p -Roots $roots) 'False' ('leftover guard refuses: ' + $p)
+}
+foreach ($p in @('C:\Program Files\Dell\TechHub', 'C:\Program Files\Dell\DTP\AnalyticsSubAgent', 'C:\Program Files (x86)\Dell\MyDell\Manager', 'C:\Program Files\Dell\Sub [1]\Agent')) {
+    Assert-Eq (Test-SafeLeftoverPath -Path $p -Roots $roots) 'True' ('leftover guard allows: ' + $p)
+}
+$d = Get-LeftoverDecision -Folder ($dell + '\DTP') -Roots $roots -TargetFolders $folders -OwnersNow @() -OwnersBefore @()
+Assert-Eq ($d.Delete.ToString() + '|' + $d.Kind) 'False|Refused' 'runtimeconfig directly in DTP: DTP never deleted'
+$d = Get-LeftoverDecision -Folder ($diag + '\Battery') -Roots $roots -TargetFolders $folders -OwnersNow @() -OwnersBefore @()
+Assert-Eq $d.Kind 'TargetFolder' 'files inside a target folder are left to step 4'
+$nested = @(
+    [pscustomobject]@{ Folder = $dell + '\TechHub'; Delete = $true },
+    [pscustomobject]@{ Folder = $dell + '\TechHub\Plugins'; Delete = $true },
+    [pscustomobject]@{ Folder = $dell + '\TechHubX'; Delete = $true },
+    [pscustomobject]@{ Folder = $dell + '\Kept'; Delete = $false }
+)
+Assert-Eq ((Select-LeftoverDeletions -Decisions $nested | ForEach-Object { $_.Folder }) -join ',') ($dell + '\TechHub,' + $dell + '\TechHubX') 'nested folder deleted with its parent; kept ones dropped'
 
 # --- Processes and services ----------------------------------------------------
 $procs = @(

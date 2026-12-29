@@ -2,7 +2,7 @@
 .SYNOPSIS
     Removes Dell SupportAssist (and the product that owns its DTP
     diagnostics folder) so its .NET 8 app files stop blocking .NET 8
-    removal. Keeps Dell SupportAssist OS Recovery Plugin for Dell Update. (v2)
+    removal. Keeps Dell SupportAssist OS Recovery Plugin for Dell Update. (v3)
 
 .DESCRIPTION
     CSPC-041 / CSPC-042 (Citrix Workspace already 2610): the .NET 8
@@ -50,6 +50,19 @@
       4. Leftover target folders are deleted only when no product that owns
          them is still installed (processes in them are closed first, and
          services whose binary was in them are deleted).
+      4b. Leftover Dell .NET 8 folders: for each folder under Program Files\Dell
+         or Program Files (x86)\Dell that still holds a .NET 8 runtimeconfig,
+         owners are re-read (Windows Installer components, InstallLocation)
+         after the uninstalls. The folder is deleted when no installed
+         product owns it: either the uninstalled product left it behind
+         (CSLT-139: DTP\AnalyticsSubAgent, DataManagerSubAgent,
+         InstrumentationSubAgent, TechHub) or nothing owned it before the
+         run (Dell Connected Service Delivery\SubAgent, MyDell\Manager).
+         A folder owned by Dell Command | Update, a kept OS Recovery Plugin,
+         a held Core Services / TechHub or any other installed product is
+         kept. Never Program Files\Dell itself or Dell\DTP; a folder inside
+         another one being deleted goes with it. Services and processes
+         running from them are stopped first.
       5. Re-scan for .NET 8 runtimeconfig files under both Dell folders and
          log what remains and who owns it, so the log says whether .NET 8
          removal is unblocked. Then re-run Update-CitrixWorkspace.ps1
@@ -60,7 +73,7 @@
     (kept by default; Dell Update uses it).
 
 .PARAMETER DryRun
-    List what would be removed and kept; change nothing.
+    List what would be removed, deleted and kept; change nothing.
 
 .NOTES
     Deploy via Endpoint Central (SYSTEM), -File invocation. The 32-bit
@@ -75,6 +88,7 @@
               uninstall command, or the run budget ran out
           1 = an uninstall or delete failed, or the script could not run
     Versions:
+      v3 = CSLT-139: the PC Analytics MSI exited 0 but left DTP\AnalyticsSubAgent, DataManagerSubAgent, InstrumentationSubAgent and TechHub, and two folders were already unowned (Dell Connected Service Delivery\SubAgent, MyDell\Manager), so step 5 found 8 .NET 8 runtimeconfigs and exited 2. Step 4b now deletes Dell folders holding a .NET 8 runtimeconfig that no installed product owns, re-read after the uninstalls.
       v2 = CSPC-043: Windows Installer component read uses a plain array (a generic List died with Argument types do not match in PowerShell 5.1) and falls back to InstallLocation on any read error.
       v1 = first release (CSPC-041, CSPC-042).
 #>
@@ -287,21 +301,27 @@ function Get-OwnerCodes {
     return @($Components | Where-Object { $_ -and (Test-PathUnder -Path $_.Path -Folder $Folder) } | ForEach-Object { ('' + $_.Product).ToUpperInvariant() } | Select-Object -Unique)
 }
 
-function Get-OwnerCodesForFile {
-    # MSI registers only each component's key file, so walk up from the
-    # file's folder (stopping before $Root) until some product has a
-    # component there.
-    param([string]$File, [string]$Root, $Components)
-    $dir = ConvertTo-WinPath $File
+function Get-ParentFolder {
+    param([string]$Path)
+    $p = ConvertTo-WinPath $Path
+    $i = $p.LastIndexOf('\')
+    if ($i -lt 1) { return '' }
+    return $p.Substring(0, $i)
+}
+
+function Get-OwnerCodesUp {
+    # MSI registers only each component's key file, so walk up from
+    # $Folder (stopping before $Root) until some product has a component
+    # at or below that level.
+    param([string]$Folder, [string]$Root, $Components)
+    $dir = ConvertTo-WinPath $Folder
     $root = ConvertTo-WinPath $Root
-    while ($true) {
-        $i = $dir.LastIndexOf('\')
-        if ($i -lt 1) { return @() }
-        $dir = $dir.Substring(0, $i)
-        if (-not (Test-PathUnder -Path $dir -Folder $root) -or $dir.Equals($root, [StringComparison]::OrdinalIgnoreCase)) { return @() }
+    while ($dir -and (Test-PathUnder -Path $dir -Folder $root) -and -not $dir.Equals($root, [StringComparison]::OrdinalIgnoreCase)) {
         $codes = @(Get-OwnerCodes -Folder $dir -Components $Components)
         if ($codes.Count -gt 0) { return $codes }
+        $dir = Get-ParentFolder $dir
     }
+    return @()
 }
 
 function Test-EntryOwnsPath {
@@ -353,6 +373,88 @@ function Get-FolderFate {
     }
 }
 
+function Get-FolderOwners {
+    # Rows {Entry, Action} for every installed product that owns $Folder:
+    # plan rows keep their action, other Dell entries are 'Installed', and
+    # a Windows Installer product with no Dell ARP entry still counts.
+    param([string]$Folder, [string]$Root, $Plan, $Arp, $Components, [string[]]$Roots)
+    $codes = @(Get-OwnerCodesUp -Folder $Folder -Root $Root -Components $Components)
+    $out = @()
+    $named = @()
+    foreach ($e in @($Arp | Where-Object { $_ })) {
+        if (-not (Test-EntryOwnsPath -Entry $e -Path $Folder -Codes $codes -Roots $Roots)) { continue }
+        $row = @($Plan | Where-Object { $_ -and $_.Entry.KeyName -eq $e.KeyName -and $_.Entry.View -eq $e.View })
+        if ($row.Count -gt 0) { $out += $row[0] } else { $out += [pscustomobject]@{ Entry = $e; Action = 'Installed'; Owns = @() } }
+        $c = Get-MsiProductCode -KeyName $e.KeyName -UninstallString $e.UninstallString
+        if ($c) { $named += $c }
+    }
+    foreach ($c in $codes) {
+        if ($named -notcontains $c) { $out += [pscustomobject]@{ Entry = [pscustomobject]@{ DisplayName = 'Windows Installer product ' + $c; KeyName = $c }; Action = 'Installed'; Owns = @() } }
+    }
+    return $out
+}
+
+function Test-SafeLeftoverPath {
+    # A leftover folder must be strictly below <Program Files>\Dell and be
+    # neither that folder nor Dell\DTP (other products keep files there).
+    param([string]$Path, [string[]]$Roots)
+    $p = ConvertTo-WinPath $Path
+    if (-not $p -or $p -match '(^|\\)\.\.?(\\|$)' -or $p -match '[*?]') { return $false }
+    foreach ($r in $Roots) {
+        $rr = ConvertTo-WinPath $r
+        if (-not $rr) { continue }
+        $dell = $rr + '\Dell'
+        if (-not (Test-PathUnder -Path $p -Folder $dell)) { continue }
+        if ($p.Equals($dell, [StringComparison]::OrdinalIgnoreCase) -or $p.Equals($dell + '\DTP', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        return $true
+    }
+    return $false
+}
+
+function Format-OwnerList {
+    param($Owners)
+    return ((@($Owners) | ForEach-Object {
+                $a = $(if ($_.Action -eq 'Remove') { 'still installed' } else { $_.Action })
+                $_.Entry.DisplayName + ' (' + $a + ')'
+            } | Select-Object -Unique) -join ', ')
+}
+
+function Get-LeftoverDecision {
+    # Folder holding a Dell .NET 8 runtimeconfig after the uninstalls.
+    # OwnersNow: installed owners read after the uninstalls. OwnersBefore:
+    # owners in the step-1 inventory. Kind: Predicted (its owner was
+    # uninstalled but left it), Unowned (no product owned it before the
+    # run either), Kept, Refused, TargetFolder (left to step 4).
+    param([string]$Folder, [string[]]$Roots, [string[]]$TargetFolders, $OwnersNow, $OwnersBefore)
+    $now = @($OwnersNow | Where-Object { $_ })
+    $before = @($OwnersBefore | Where-Object { $_ })
+    if (-not (Test-SafeLeftoverPath -Path $Folder -Roots $Roots)) {
+        return [pscustomobject]@{ Folder = $Folder; Delete = $false; Kind = 'Refused'; Reason = 'not a folder below Program Files\Dell that may be deleted' }
+    }
+    if (@($TargetFolders | Where-Object { Test-PathUnder -Path $Folder -Folder $_ }).Count -gt 0) {
+        return [pscustomobject]@{ Folder = $Folder; Delete = $false; Kind = 'TargetFolder'; Reason = 'inside a target folder (step 4)' }
+    }
+    if ($now.Count -gt 0) {
+        return [pscustomobject]@{ Folder = $Folder; Delete = $false; Kind = 'Kept'; Reason = 'owned by ' + (Format-OwnerList $now) }
+    }
+    $removed = @($before | Where-Object { $_.Action -eq 'Remove' })
+    if ($before.Count -gt 0 -and $removed.Count -eq $before.Count) {
+        $names = (@($removed | ForEach-Object { $_.Entry.DisplayName } | Select-Object -Unique) -join ', ')
+        return [pscustomobject]@{ Folder = $Folder; Delete = $true; Kind = 'Predicted'; Reason = 'left behind by ' + $names }
+    }
+    return [pscustomobject]@{ Folder = $Folder; Delete = $true; Kind = 'Unowned'; Reason = 'no installed product owns it' }
+}
+
+function Select-LeftoverDeletions {
+    # Deletable decisions, dropping any folder inside another one being deleted.
+    param($Decisions)
+    $del = @($Decisions | Where-Object { $_ -and $_.Delete })
+    return @($del | Where-Object {
+            $f = $_.Folder
+            @($del | Where-Object { -not $_.Folder.Equals($f, [StringComparison]::OrdinalIgnoreCase) -and (Test-PathUnder -Path $f -Folder $_.Folder) }).Count -eq 0
+        })
+}
+
 function Get-RuntimeConfigNet8Need {
     # Same rule as Update-CitrixWorkspace.ps1: the 8.x shared framework a
     # runtimeconfig binds to, or $null (self-contained, other major, or
@@ -373,10 +475,12 @@ function Get-RuntimeConfigNet8Need {
 }
 
 function Get-Net8ConfigFate {
-    # Owners: plan rows owning the file. InDeletedFolder: inside a target
-    # folder that will be deleted. AfterRun: the file still exists after
-    # the removal steps, so it remains whatever the plan said.
-    param($Owners, [bool]$InDeletedFolder, [bool]$AfterRun)
+    # Owners: rows owning the file. InDeletedFolder: inside a target
+    # folder that will be deleted. LeftoverDeletable: its folder passes
+    # Test-SafeLeftoverPath, so step 4b deletes it when nothing owns it.
+    # AfterRun: the file still exists after the removal steps, so it
+    # remains whatever the plan said.
+    param($Owners, [bool]$InDeletedFolder, [bool]$AfterRun, [bool]$LeftoverDeletable = $false)
     $o = @($Owners | Where-Object { $_ })
     $names = (@($o | ForEach-Object { $_.Entry.DisplayName } | Select-Object -Unique) -join ', ')
     $kept = @($o | Where-Object { $_.Action -eq 'Keep' })
@@ -389,6 +493,7 @@ function Get-Net8ConfigFate {
     }
     if ($o.Count -gt 0) { return [pscustomobject]@{ Remains = $false; Reason = 'removed with ' + $names } }
     if ($InDeletedFolder) { return [pscustomobject]@{ Remains = $false; Reason = 'removed with the leftover folder' } }
+    if ($LeftoverDeletable) { return [pscustomobject]@{ Remains = $false; Reason = 'no installed product owns it; its folder is deleted in step 4b' } }
     return [pscustomobject]@{ Remains = $true; Reason = 'no installed product owns it; delete it by hand' }
 }
 
@@ -460,7 +565,7 @@ if ($env:DELL_SA_DOTSOURCE -eq '1') { return }
 
 if (Test-Needs64BitRelaunch -Is64BitOS ([Environment]::Is64BitOperatingSystem) -Is64BitProcess ([Environment]::Is64BitProcess)) {
     $ps64 = $env:WINDIR + '\Sysnative\WindowsPowerShell\v1.0\powershell.exe'
-    if (Test-Path $ps64) {
+    if (Test-Path -LiteralPath $ps64) {
         $relaunchArgs = Get-RelaunchArguments -ScriptPath $PSCommandPath -Bound $PSBoundParameters
         & $ps64 @relaunchArgs
         exit $LASTEXITCODE
@@ -480,7 +585,7 @@ $LogDir = 'C:\Logs\CompoSecure'
 if ($Fixture -and $Fixture.LogDir) { $LogDir = '' + $Fixture.LogDir }
 $Stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $LogFile = Join-Path $LogDir ('DellSupportAssist_' + $Stamp + '.log')
-if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
+if (-not (Test-Path -LiteralPath $LogDir)) { $null = [IO.Directory]::CreateDirectory($LogDir) }
 $WinDir = $env:WINDIR
 if (-not $WinDir) { $WinDir = 'C:\Windows' }
 $MsiExe = $WinDir + '\System32\msiexec.exe'
@@ -500,7 +605,7 @@ function Write-Log {
     param([string]$Msg, [string]$Level = 'INFO')
     $line = '[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] [' + $Level + '] ' + $Msg
     Write-Host $line
-    Add-Content -Path $LogFile -Value $line -ErrorAction SilentlyContinue
+    Add-Content -LiteralPath $LogFile -Value $line -ErrorAction SilentlyContinue
 }
 
 function Read-ArpEntries {
@@ -685,15 +790,15 @@ function Get-Net8Configs {
 
 function Write-Net8Report {
     # Returns the files that remain (or would remain).
-    param($Plan, $Components, [string[]]$DeleteFolders, [bool]$AfterRun)
+    param($Plan, $Arp, $Components, [string[]]$DeleteFolders, [bool]$AfterRun)
     $remain = @()
     $cfgs = @(Get-Net8Configs)
     if ($cfgs.Count -eq 0) { Write-Log '  No .NET 8 runtimeconfig.json under Program Files\Dell or Program Files (x86)\Dell.'; return @() }
     foreach ($c in $cfgs) {
-        $codes = @(Get-OwnerCodesForFile -File $c.Path -Root $c.Root -Components $Components)
-        $owners = @($Plan | Where-Object { Test-EntryOwnsPath -Entry $_.Entry -Path $c.Path -Codes $codes -Roots $ProgramFilesRoots })
+        $dir = Get-ParentFolder $c.Path
+        $owners = @(Get-FolderOwners -Folder $dir -Root $c.Root -Plan $Plan -Arp $Arp -Components $Components -Roots $ProgramFilesRoots)
         $inDel = @($DeleteFolders | Where-Object { Test-PathUnder -Path $c.Path -Folder $_ }).Count -gt 0
-        $fate = Get-Net8ConfigFate -Owners $owners -InDeletedFolder $inDel -AfterRun $AfterRun
+        $fate = Get-Net8ConfigFate -Owners $owners -InDeletedFolder $inDel -AfterRun $AfterRun -LeftoverDeletable (Test-SafeLeftoverPath -Path $dir -Roots $ProgramFilesRoots)
         if ($fate.Remains) {
             $remain += $c
             Write-Log ('  REMAINS ' + $c.Path + '  [' + $c.Need + ']  ' + $fate.Reason) -Level WARN
@@ -716,7 +821,7 @@ $results = @()
 
 try {
     Write-Log '=============================================='
-    Write-Log ' Remove Dell SupportAssist (v2)'
+    Write-Log ' Remove Dell SupportAssist (v3)'
     Write-Log (' Host    : ' + $env:COMPUTERNAME)
     Write-Log (' Options : IncludeOSRecoveryPlugin=' + $IncludeOSRecoveryPlugin + ' DryRun=' + $DryRun + $(if ($Fixture) { '  (fixture ' + $env:DELL_SA_FIXTURE + ')' } else { '' }))
     Write-Log '=============================================='
@@ -751,7 +856,7 @@ try {
     if (@($TargetFolders | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) { Write-Log '    none present' }
 
     Write-Log '  .NET 8 app files under Dell (what the .NET 8 readiness scan blocks on):'
-    $remainPlanned = @(Write-Net8Report -Plan $plan -Components $comps -DeleteFolders $deleteFolders -AfterRun $false)
+    $remainPlanned = @(Write-Net8Report -Plan $plan -Arp $arp -Components $comps -DeleteFolders $deleteFolders -AfterRun $false)
 
     $toRemove = @($plan | Where-Object { $_.Action -eq 'Remove' })
     foreach ($row in ($plan | Where-Object { $_.Action -eq 'Keep' })) { $results += 'KEPT     ' + $row.Entry.DisplayName + ' ' + $row.Entry.DisplayVersion + ' (pass -IncludeOSRecoveryPlugin to remove it)' }
@@ -881,13 +986,72 @@ try {
         }
     }
 
+    # ---- 4b. Leftover Dell .NET 8 folders (owners re-read after the uninstalls)
+    # The folder holding each remaining runtimeconfig is deleted when no
+    # installed product owns it: the uninstalled owner left it (CSLT-139:
+    # DTP\AnalyticsSubAgent, TechHub...) or nothing owned it to begin with.
+    $leftCfgs = @(Get-Net8Configs)
+    $leftDecisions = @()
+    foreach ($dir in @($leftCfgs | ForEach-Object { Get-ParentFolder $_.Path } | Select-Object -Unique)) {
+        $root = @($leftCfgs | Where-Object { (Get-ParentFolder $_.Path) -eq $dir })[0].Root
+        $before = @(Get-FolderOwners -Folder $dir -Root $root -Plan $plan -Arp $arp -Components $comps -Roots $ProgramFilesRoots)
+        if ($DryRun) {
+            $now = @($before | Where-Object { $_.Action -ne 'Remove' })
+        } else {
+            $now = @(Get-FolderOwners -Folder $dir -Root $root -Plan $afterPlan -Arp $afterArp -Components $afterComps -Roots $ProgramFilesRoots)
+        }
+        $leftDecisions += Get-LeftoverDecision -Folder $dir -Roots $ProgramFilesRoots -TargetFolders $TargetFolders -OwnersNow $now -OwnersBefore $before
+    }
+    $leftDelete = @(Select-LeftoverDeletions -Decisions $leftDecisions)
+    if (@($leftDecisions | Where-Object { $_.Kind -ne 'TargetFolder' }).Count -gt 0) {
+        Write-Log '[4b] Leftover Dell .NET 8 folders'
+        foreach ($dec in ($leftDecisions | Where-Object { -not $_.Delete -and $_.Kind -ne 'TargetFolder' })) {
+            Write-Log ('  Keeping ' + $dec.Folder + ': ' + $dec.Reason) -Level WARN
+        }
+        if ($leftDelete.Count -gt 0) {
+            $leftFolders = @($leftDelete | ForEach-Object { $_.Folder })
+            Stop-DellServices -Folders $leftFolders
+            foreach ($f in $leftFolders) { Stop-ProcessesInFolder -Folder $f }
+        }
+        foreach ($dec in $leftDelete) {
+            $f = $dec.Folder
+            if ($DryRun) {
+                $when = $(if ($dec.Kind -eq 'Predicted') { ' if it is still there after the uninstall' } else { '' })
+                Write-Log ('  [DRYRUN] Would delete ' + $f + $when + ' (' + $dec.Reason + ')')
+                $results += 'DRYRUN   would delete ' + $f + $when + ' (' + $dec.Reason + ')'
+                continue
+            }
+            $item = Get-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+            if (-not $item) { continue }
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                Write-Log ('  Refusing to delete ' + $f + ': it is a link (reparse point).') -Level WARN
+                continue
+            }
+            $err = Remove-PathVerified -Path $f
+            if ($err) {
+                if ($Reboot) {
+                    Write-Log ('  Could not delete ' + $f + ' yet (' + $err + '); expected until the reboot.') -Level WARN
+                    $results += 'PENDING  ' + $f + ' -- delete after the reboot if still there'
+                } else {
+                    Write-Log ('  Could not delete ' + $f + ': ' + $err) -Level ERROR
+                    $results += 'FAILED   ' + $f + ' -- ' + $err
+                    $Failed = $true
+                }
+            } else {
+                Write-Log ('  Deleted ' + $f + ' (' + $dec.Reason + ')')
+                $results += 'REMOVED  ' + $f + ' (' + $dec.Reason + ')'
+                Remove-OrphanServices -Folder $f
+            }
+        }
+    }
+
     # ---- 5. Re-scan .NET 8 app files ----------------------------------------
     Write-Log $(if ($DryRun) { '[5] .NET 8 app files that would remain' } else { '[5] Re-scan .NET 8 app files under Dell' })
     if ($DryRun) {
         $remain = $remainPlanned
         foreach ($c in $remain) { Write-Log ('  would REMAIN ' + $c.Path) -Level WARN }
     } else {
-        $remain = @(Write-Net8Report -Plan $afterPlan -Components $afterComps -DeleteFolders @() -AfterRun $true)
+        $remain = @(Write-Net8Report -Plan $afterPlan -Arp $afterArp -Components $afterComps -DeleteFolders @() -AfterRun $true)
     }
     if ($remain.Count -eq 0) {
         Write-Log ('  ' + $(if ($DryRun) { 'After a real run, no' } else { 'No' }) + ' Dell file needs .NET 8: Dell no longer blocks .NET 8 removal. Re-run Update-CitrixWorkspace.ps1 -RemoveDotNet8.')
