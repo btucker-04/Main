@@ -417,6 +417,22 @@ Removes classic Microsoft Teams 1.x (Nessus 175408, 179635 -- "Microsoft Teams <
 |----------|------|---------|-------------|
 | `-DryRun` | switch | off | Report what would be removed; change nothing. |
 
+## Remove-DellSupportAssist.ps1
+Removes Dell SupportAssist so its .NET 8 app files stop blocking .NET 8 removal. On CSPC-041 and CSPC-042 (Citrix Workspace already 2610), the .NET 8 readiness scan in `Update-CitrixWorkspace.ps1` blocked only on Dell files: eleven `C:\Program Files\Dell\DTP\DiagnosticsSubAgent\*DiagnosticWrapper.runtimeconfig.json` and `C:\Program Files\Dell\SupportAssistAgent\bin\Dell.SupportAssist.Client.UIHelper.runtimeconfig.json`.
+
+**What it removes:** every Add/Remove Programs entry (both registry views, hidden Burn bundle children included) with publisher Dell whose name starts with `Dell SupportAssist` (home, business, Remediation, PC Analytics), plus whatever Dell product owns `Dell\SupportAssistAgent` or `Dell\DTP\DiagnosticsSubAgent`. The owner is read from Windows Installer component registrations and ARP `InstallLocation`. Services and processes running from those folders are stopped first. Burn bundles are uninstalled with their `QuietUninstallString` (`/uninstall /quiet /norestart`), then MSIs with `msiexec /x {code} /qn /norestart REBOOT=ReallySuppress`, and old NSIS uninstallers with `/S`. Each removal is verified by re-reading ARP. Leftover `SupportAssistAgent` and `DTP\DiagnosticsSubAgent` folders are deleted only when no product that owns them is still installed.
+
+**What it keeps:** `Dell SupportAssist OS Recovery Plugin for Dell Update` (Dell Update uses it) unless `-IncludeOSRecoveryPlugin`. It never touches Dell Command | *, Dell Update and its plugins, Dell Optimizer, Dell Power Manager or drivers, even when one of them owns a target folder. A shared Dell platform (Core Services, TechHub) that owns `DiagnosticsSubAgent` is held while Dell Optimizer, Pair, Peripheral Manager or Power Manager is installed.
+
+At the end it re-scans `Program Files\Dell` and `Program Files (x86)\Dell` for `*.runtimeconfig.json` bound to .NET 8 (same rule as the readiness scan). It logs each file that remains with its owner, for example a file owned by the kept OS Recovery plugin. When none remain, re-run `Update-CitrixWorkspace.ps1 -RemoveDotNet8` to remove .NET 8.
+
+Dependency files: none. Exit `0` = SupportAssist gone and no Dell .NET 8 file remains, `3010` = same, reboot needed, `2` = something remains that needs a human (a .NET 8 file owned by a kept, protected or held product, an entry with no silent uninstall command, or the 50-minute run budget ran out), `1` = an uninstall or delete failed. EC success codes `0,3010`. Log: `C:\Logs\CompoSecure\DellSupportAssist_<timestamp>.log`, msiexec logs beside it.
+
+| Argument | Type | Default | Description |
+|----------|------|---------|-------------|
+| `-IncludeOSRecoveryPlugin` | switch | off | Also uninstall Dell SupportAssist OS Recovery Plugin for Dell Update. |
+| `-DryRun` | switch | off | List what would be removed and kept; change nothing. |
+
 ## Update-WebpImageExtension.ps1
 Updates the Microsoft WebP Image Extension Store app past 1.2.31.0 (Nessus 346896, CVE-2026-70351). Tenable reads the version in the `C:\Program Files\WindowsApps\Microsoft.WebpImageExtension_<version>_…` folder name, so success means no folder below 1.2.31.0 is left. The 32-bit EC agent is relaunched into 64-bit PowerShell.
 
