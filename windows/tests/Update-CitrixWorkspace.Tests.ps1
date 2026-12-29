@@ -326,6 +326,47 @@ Assert-Eq $vcFails.Count '2' 'CSPRLT-94: both VC++ failure events kept'
 Assert-Eq (Get-MsiFailureHint -Messages $vcFails) 'The installed Microsoft Visual C++ 2022 X86 Minimum Runtime - 14.42.34433 cannot be upgraded: Windows Installer''s cached copy of the old version is missing (MSI 1714 / 1612). Run Update-VCRedist.ps1 to clear it and install the latest runtime, then retry.' 'CSPRLT-94: VC++ 1714/1612 named'
 Assert-Eq (Get-MsiFailureHint -Messages $msiEvents) '' 'other failures: no VC++ hint'
 
+# --- CSMEPC-03: program names and key names are not wildcards ------------------
+# [1] Current state / Windows architecture : x64, then:
+#   Update-CitrixWorkspace.ps1 : Cannot retrieve the dynamic parameters for the cmdlet. The specified wildcard
+#   character pattern is not valid: BeyondTrust Remote Support Jump Client [composecure.beyondtrustcloud.com-62729770]
+. (Join-Path $here 'LiteralPathAudit.ps1')
+$bracketName = 'BeyondTrust Remote Support Jump Client [composecure.beyondtrustcloud.com-62729770]'
+$probe = [System.Management.Automation.Language.Parser]::ParseInput('Get-ItemProperty $k.PSPath; Get-ChildItem $r; Test-Path -Path $p; Get-ItemProperty -LiteralPath $k.PSPath; Test-Path ''C:\x''', [ref]$null, [ref]$null)
+Assert-Eq (@(Get-WildcardPathCalls -Ast $probe).Count) '3' 'audit flags positional and named -Path built from data'
+$tokens = $null; $parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+Assert-Eq $parseErrors.Count 0 'script parses'
+Assert-Eq ((Get-WildcardPathCalls -Ast $ast) -join ' | ') '' 'CSMEPC-03: every provider cmdlet on a derived path uses -LiteralPath'
+Assert-Eq (@($tokens | Where-Object { $_.Text -match [char]34 }).Count) 0 'no literal double quote in the script'
+$likeData = @($ast.FindAll({ param($n)
+            $n -is [System.Management.Automation.Language.BinaryExpressionAst] -and ('' + $n.Operator) -match '(?i)like' -and
+            $n.Right -isnot [System.Management.Automation.Language.StringConstantExpressionAst]
+        }, $true) | ForEach-Object { $_.Extent.Text })
+Assert-Eq ($likeData -join ' | ') '' '-like / -notlike patterns are only strings we wrote'
+
+if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+    $testKey = 'Software\CitrixWorkspaceTests-' + [guid]::NewGuid().ToString('N')
+    $sub = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($testKey + '\Uninstall\' + $bracketName)
+    $sub.SetValue('DisplayName', $bracketName)
+    $sub.SetValue('DisplayVersion', '25.3.0')
+    $sub.Close()
+    $sub = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($testKey + '\Uninstall\Citrix Workspace 2507')
+    $sub.SetValue('DisplayName', 'Citrix Workspace 2507')
+    $sub.SetValue('DisplayVersion', '25.7.1.10')
+    $sub.Close()
+    try {
+        $entries = @(Get-ArpEntries -Roots @('HKCU:\' + $testKey + '\Uninstall'))
+        Assert-Eq $entries.Count '2' 'CSMEPC-03: bracketed uninstall key is read, not treated as a wildcard'
+        Assert-Eq (@($entries | Where-Object { $_.DisplayName -eq $bracketName }).Count) '1' 'CSMEPC-03: bracketed DisplayName returned as-is'
+        Assert-Eq (Select-CwaArpEntry -Entries $entries).Version '25.7.1.10' 'CSMEPC-03: CWA still found beside the bracketed entry'
+    } finally {
+        [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($testKey)
+    }
+} else {
+    Write-Host 'SKIP CSMEPC-03 registry test (Windows only)'
+}
+
 if ($failed -gt 0) { Write-Host "$failed test(s) failed"; exit 1 }
 Write-Host 'All tests passed'
 exit 0

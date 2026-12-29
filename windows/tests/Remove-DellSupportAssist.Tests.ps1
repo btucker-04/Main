@@ -308,6 +308,20 @@ $outsideTry = @($readDell.Body.EndBlock.Statements | Where-Object { $_ -isnot [S
 Assert-Eq ($outsideTry -join ' | ') '' 'Read-DellComponents: registry read and return are inside try/catch'
 Assert-Eq (@($tryStmt.CatchClauses[0].Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.ReturnStatementAst] }, $true)).Count -gt 0) 'True' 'Read-DellComponents: catch returns an empty result'
 
+# CSMEPC-03: Update-CitrixWorkspace died on an uninstall key named
+#   BeyondTrust Remote Support Jump Client [composecure.beyondtrustcloud.com-62729770]
+# passed to Get-ItemProperty as a -Path wildcard. Keep every path here literal.
+. (Join-Path $here 'LiteralPathAudit.ps1')
+Assert-Eq ((Get-WildcardPathCalls -Ast $ast) -join ' | ') '' 'CSMEPC-03: every provider cmdlet on a derived path uses -LiteralPath'
+$likeData = @($ast.FindAll({ param($n)
+            $n -is [System.Management.Automation.Language.BinaryExpressionAst] -and ('' + $n.Operator) -match '(?i)like' -and
+            $n.Right -isnot [System.Management.Automation.Language.StringConstantExpressionAst]
+        }, $true) | ForEach-Object { $_.Extent.Text })
+Assert-Eq ($likeData -join ' | ') '' '-like / -notlike patterns are only strings we wrote'
+$bracketName = 'BeyondTrust Remote Support Jump Client [composecure.beyondtrustcloud.com-62729770]'
+$bracketEntry = [pscustomobject]@{ DisplayName = $bracketName; Publisher = 'BeyondTrust Corporation'; DisplayVersion = '24.3.1'; KeyName = $bracketName; UninstallString = ''; QuietUninstallString = ''; InstallLocation = ''; SystemComponent = 0 }
+Assert-Eq (@(Get-DellPlan -Entries @($bracketEntry) -Folders @() -Components @() -Roots @('C:\Program Files') -IncludeOSRecovery $false).Count) '0' 'CSMEPC-03: bracketed non-Dell entry is ignored, not an error'
+
 $gateLine = @($tokens | Where-Object { $_.Text -eq 'DELL_SA_DOTSOURCE' -or $_.Text -match 'DELL_SA_DOTSOURCE' })[0].Extent.StartLineNumber
 $firstRuntime = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in @('Write-Log', 'Read-ArpEntries') }, $true) | ForEach-Object { $_.Extent.StartLineNumber } | Sort-Object)[0]
 Assert-Eq ($gateLine -lt $firstRuntime) 'True' 'test gate comes before any runtime call'

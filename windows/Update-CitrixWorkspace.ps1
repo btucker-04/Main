@@ -125,6 +125,13 @@
     Exit: 0 = done / 3010 = done, reboot needed /
           2 = deferred or needs a human (session open, .NET 8 still needed) /
           1 = failed
+    Versions:
+      CSMEPC-03 (2026-12-29): program names, uninstall key names and folder
+      paths are read literally (-LiteralPath). An uninstall key named
+      BeyondTrust Remote Support Jump Client [composecure.beyondtrustcloud.com-62729770]
+      was passed to Get-ItemProperty as a wildcard -Path, and its [ ] made the
+      run die at [1] Current state with Cannot retrieve the dynamic parameters
+      for the cmdlet. The specified wildcard character pattern is not valid.
 #>
 [CmdletBinding()]
 param(
@@ -409,15 +416,15 @@ function Find-Net8Apps {
     $pfDirs = @($env:ProgramFiles)
     if (${env:ProgramFiles(x86)}) { $pfDirs += ${env:ProgramFiles(x86)} }
     $dirs = @($pfDirs)
-    foreach ($u in @(Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue)) {
+    foreach ($u in @(Get-ChildItem -LiteralPath 'C:\Users' -Directory -ErrorAction SilentlyContinue)) {
         $p = $u.FullName + '\AppData\Local\Programs'
-        if (Test-Path $p) { $dirs += $p }
+        if (Test-Path -LiteralPath $p) { $dirs += $p }
     }
     $hits = @()
     foreach ($d in $dirs) {
         $root = $null
         if ($pfDirs -contains $d) { $root = (Get-Item -LiteralPath $d -ErrorAction SilentlyContinue).FullName }
-        foreach ($f in @(Get-ChildItem $d -Recurse -File -Filter '*.runtimeconfig.json' -ErrorAction SilentlyContinue)) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $d -Recurse -File -Filter '*.runtimeconfig.json' -ErrorAction SilentlyContinue)) {
             if ($f.FullName -match '\\dotnet\\') { continue }
             $json = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
             $need = Get-RuntimeConfigNet8Need -Json $json
@@ -543,11 +550,33 @@ function Format-DotNet8Folders {
     return (($Folders | ForEach-Object { $_.Framework + ' ' + $_.Version + ' (' + $_.Arch + ')' }) -join '; ')
 }
 
+function Get-ArpEntries {
+    # Uninstall key names are data, so every read is -LiteralPath: CSMEPC-03 had
+    # BeyondTrust Remote Support Jump Client [composecure.beyondtrustcloud.com-62729770],
+    # an invalid wildcard that killed the run as a -Path.
+    param([string[]]$Roots = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+    ))
+    $out = @()
+    foreach ($r in $Roots) {
+        $isWow = ($r -match 'WOW6432Node')
+        foreach ($k in @(Get-ChildItem -LiteralPath $r -ErrorAction SilentlyContinue)) {
+            $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+            if ($p -and $p.DisplayName) {
+                $p | Add-Member -NotePropertyName IsWow -NotePropertyValue $isWow -Force
+                $out += $p
+            }
+        }
+    }
+    return $out
+}
+
 if ($env:CITRIX_WORKSPACE_DOTSOURCE -eq '1') { return }
 
 if (Test-Needs64BitRelaunch -Is64BitOS ([Environment]::Is64BitOperatingSystem) -Is64BitProcess ([Environment]::Is64BitProcess)) {
     $ps64 = $env:WINDIR + '\Sysnative\WindowsPowerShell\v1.0\powershell.exe'
-    if (Test-Path $ps64) {
+    if (Test-Path -LiteralPath $ps64) {
         $relaunchArgs = Get-RelaunchArguments -ScriptPath $PSCommandPath -Bound $PSBoundParameters
         & $ps64 @relaunchArgs
         exit $LASTEXITCODE
@@ -556,33 +585,14 @@ if (Test-Needs64BitRelaunch -Is64BitOS ([Environment]::Is64BitOperatingSystem) -
 
 $LogDir  = 'C:\Logs\CompoSecure'
 $LogFile = $LogDir + '\CitrixWorkspace_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.log'
-if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
+if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
 $TempDir = $env:WINDIR + '\Temp'
 
 function Write-Log {
     param([string]$Msg, [string]$Level = 'INFO')
     $line = '[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] [' + $Level + '] ' + $Msg
     Write-Host $line
-    Add-Content -Path $LogFile -Value $line -ErrorAction SilentlyContinue
-}
-
-function Get-ArpEntries {
-    $roots = @(
-        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
-        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
-    )
-    $out = @()
-    foreach ($r in $roots) {
-        $isWow = ($r -match 'WOW6432Node')
-        foreach ($k in @(Get-ChildItem $r -ErrorAction SilentlyContinue)) {
-            $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
-            if ($p -and $p.DisplayName) {
-                $p | Add-Member -NotePropertyName IsWow -NotePropertyValue $isWow -Force
-                $out += $p
-            }
-        }
-    }
-    return $out
+    Add-Content -LiteralPath $LogFile -Value $line -ErrorAction SilentlyContinue
 }
 
 function Get-DotNetRoots {
@@ -600,7 +610,7 @@ function Get-X86DesktopVersions {
     $root = (Get-DotNetRoots | Where-Object { $_.Arch -eq 'x86' } | Select-Object -First 1).Path
     $dir = $root + '\shared\Microsoft.WindowsDesktop.App'
     $out = @()
-    foreach ($d in @(Get-ChildItem $dir -Directory -ErrorAction SilentlyContinue)) {
+    foreach ($d in @(Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue)) {
         $v = ConvertTo-SafeVersion $d.Name
         if ($v) { $out += $v }
     }
@@ -611,8 +621,8 @@ function Get-DotNet8Folders {
     # Objects: Framework, Version, Arch.
     $out = @()
     foreach ($r in Get-DotNetRoots) {
-        foreach ($fw in @(Get-ChildItem ($r.Path + '\shared') -Directory -ErrorAction SilentlyContinue)) {
-            foreach ($d in @(Get-ChildItem $fw.FullName -Directory -Filter '8.*' -ErrorAction SilentlyContinue)) {
+        foreach ($fw in @(Get-ChildItem -LiteralPath ($r.Path + '\shared') -Directory -ErrorAction SilentlyContinue)) {
+            foreach ($d in @(Get-ChildItem -LiteralPath $fw.FullName -Directory -Filter '8.*' -ErrorAction SilentlyContinue)) {
                 $out += [pscustomobject]@{ Framework = $fw.Name; Version = $d.Name; Arch = $r.Arch }
             }
         }
@@ -694,7 +704,7 @@ function Install-DotNet10Desktop {
         if (-not $ok -or -not (Test-ExeHeader -Path $exe -MinBytes 5MB)) {
             Write-Log '  Download failed or is not an installer (proxy block page?). Stage' -Level ERROR
             Write-Log '  windowsdesktop-runtime-10.*-win-x86.exe beside this script.' -Level ERROR
-            Remove-Item $exe -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
             return 'FAIL'
         }
     }
@@ -703,7 +713,7 @@ function Install-DotNet10Desktop {
     $dq = [string][char]34
     $code = Invoke-Installer -Path $exe -Arguments @('/install', '/quiet', '/norestart', '/log', ($dq + $bundleLog + $dq)) -TimeoutMinutes 20
     Write-Log ('  Exit code: ' + $(if ($null -eq $code) { '(not reported)' } else { $code }))
-    if (-not $staged) { Remove-Item $exe -Force -ErrorAction SilentlyContinue }
+    if (-not $staged) { Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue }
     $outcome = Get-InstallOutcome -ExitCode $code
     if ($outcome -eq 'UNKNOWN') {
         $now = @(Get-X86DesktopVersions | Where-Object { $_ -ge $DotNet10MinDesktop })
@@ -816,7 +826,7 @@ if ($cwa) {
     foreach ($pf in @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ } | Select-Object -Unique) {
         $outside += @(Get-Item -LiteralPath ($pf + '\Citrix\ICA Client\wfica32.exe'), ($pf + '\Citrix\ICA Client\wfica.exe') -ErrorAction SilentlyContinue)
     }
-    foreach ($u in @(Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue)) {
+    foreach ($u in @(Get-ChildItem -LiteralPath 'C:\Users' -Directory -ErrorAction SilentlyContinue)) {
         $outside += @(Get-Item -LiteralPath ($u.FullName + '\AppData\Local\Citrix\ICA Client\wfica32.exe'), ($u.FullName + '\AppData\Local\Citrix\ICA Client\wfica.exe') -ErrorAction SilentlyContinue)
     }
     foreach ($f in @($outside | Sort-Object FullName -Unique)) {
@@ -1029,7 +1039,7 @@ if ($net8.Count -eq 0) {
     } else {
         $remover = $null
         foreach ($d in @($PSScriptRoot, 'C:\')) {
-            if ($d -and (Test-Path ($d + '\Remove-DotNetEolChannel.ps1'))) { $remover = $d + '\Remove-DotNetEolChannel.ps1'; break }
+            if ($d -and (Test-Path -LiteralPath ($d + '\Remove-DotNetEolChannel.ps1'))) { $remover = $d + '\Remove-DotNetEolChannel.ps1'; break }
         }
         if (-not $remover) {
             Write-Log '  Remove-DotNetEolChannel.ps1 is not staged beside this script; add it to' -Level ERROR
