@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Remediation: Microsoft .NET Core security updates (v3.17)
+    Remediation: Microsoft .NET Core security updates (v3.18)
     Nessus Plugin IDs : 302122, 307353 (+ 314679, 320854, 326863 -- same fix)
 
 .DESCRIPTION
@@ -13,6 +13,15 @@
          cleanup removed it (or anything else went sideways), reinstalls
          and re-verifies. Exits 1 if the machine does not end in a
          strictly better state than it started.
+
+    v3.18 (CSPC-049 / CSPC-050, 2026-12-29): Phase 4 counted
+    CWAInstaller.runtimeconfig.json in Citrix's installer cache folders
+    (<Program Files>\Citrix\Ctx-<GUID> and \Citrix Workspace <version>,
+    left by CWA setup) as apps that need .NET 8, so -RemoveRetiredMajor
+    refused on hosts already on CWA 2610. Those files are now logged as
+    "Not a blocker: Citrix installer cache" and not counted. They are not
+    deleted. The ICA Client files of a CWA older than 26.7, and that file
+    name anywhere else, still block.
 
     v3.17 (CSLT-217, 2026-11-24): plugins 320854 through 380356 all flagged
     Path C:\Program Files\dotnet\ (and the x86 root) at 8.0.27.36030, the
@@ -1608,12 +1617,25 @@ function Invoke-ArpEntryRemoval {
     }
 }
 
+function Test-CitrixInstallerCacheConfig {
+    # True for CWAInstaller.runtimeconfig.json in a Citrix installer cache
+    # folder, <Program Files>\Citrix\Ctx-<GUID> or \Citrix Workspace <version>.
+    # CWA's setup leaves these behind; nothing runs them, so they do not need
+    # the retiring major (CSPC-049, CSPC-050). RelativePath is below the
+    # Program Files root. ICA Client and any other folder still count.
+    param([string]$RelativePath)
+    $guid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+    return ($RelativePath -match ('(?i)^[\\/]?Citrix[\\/](Ctx-\{?' + $guid + '\}?|Citrix Workspace \d[\d.]*)[\\/]CWAInstaller\.runtimeconfig\.json$'))
+}
+
 function Find-RuntimeConfigPins {
     # <app>.runtimeconfig.json files whose app needs .NET $Major (see
     # Test-RuntimeConfigNeedsMajor). The dotnet roots are skipped: the SDK's
-    # own tools there go with the SDK.
+    # own tools there go with the SDK. Citrix installer cache leftovers (see
+    # Test-CitrixInstallerCacheConfig) are logged as not a blocker.
     param([int]$Major)
-    $roots = @('C:\Program Files', 'C:\Program Files (x86)', 'C:\ProgramData', 'C:\inetpub')
+    $pfRoots = @('C:\Program Files', 'C:\Program Files (x86)')
+    $roots = @($pfRoots) + @('C:\ProgramData', 'C:\inetpub')
     foreach ($u in @(Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue)) {
         foreach ($sub in @('AppData\Local', 'AppData\Roaming', '.dotnet\tools')) {
             $p = $u.FullName + '\' + $sub
@@ -1624,10 +1646,18 @@ function Find-RuntimeConfigPins {
     $hits = @()
     foreach ($r in $roots) {
         if (-not (Test-Path -LiteralPath $r)) { continue }
+        $pf = $null
+        if ($pfRoots -contains $r) { $pf = (Get-Item -LiteralPath $r).FullName }
         foreach ($f in @(Get-ChildItem -LiteralPath $r -Filter '*.runtimeconfig.json' -Recurse -Depth 8 -File -ErrorAction SilentlyContinue)) {
             if ($f.FullName -match $skip) { continue }
             $text = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
-            if (Test-RuntimeConfigNeedsMajor -Json $text -Major $Major) { $hits += $f.FullName }
+            if (-not (Test-RuntimeConfigNeedsMajor -Json $text -Major $Major)) { continue }
+            if ($pf -and $f.FullName.StartsWith($pf, [StringComparison]::OrdinalIgnoreCase) -and
+                (Test-CitrixInstallerCacheConfig -RelativePath $f.FullName.Substring($pf.Length))) {
+                Write-Log ('      Not a blocker: Citrix installer cache: ' + $f.FullName)
+                continue
+            }
+            $hits += $f.FullName
         }
     }
     return $hits
@@ -1683,7 +1713,7 @@ $script:MuxerBrokenRoots = @()
 $script:MuxerFailures    = @()
 
 Write-Log '=============================================='
-Write-Log ' .NET Runtime Update (v3.17) -- 302122/307353/314679/320854/326863/+.NETCore-family'
+Write-Log ' .NET Runtime Update (v3.18) -- 302122/307353/314679/320854/326863/+.NETCore-family'
 Write-Log (' Host   : ' + $env:COMPUTERNAME)
 # Echo EVERY switch, so a log proves which arguments actually arrived. Endpoint
 # Central has a history in this environment of altering argument strings, and a

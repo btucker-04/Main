@@ -29,7 +29,11 @@
          Desktop Runtime is present.
       7. .NET 8 readiness. Reports what still needs .NET 8: an older CWA, or
          any framework-dependent app whose *.runtimeconfig.json targets an
-         8.x shared framework without rollForward LatestMajor. With
+         8.x shared framework without rollForward LatestMajor. The
+         CWAInstaller.runtimeconfig.json that CWA setup leaves in its
+         installer cache folders (<Program Files>\Citrix\Ctx-<GUID> and
+         \Citrix Workspace <version>) is logged as not a blocker: nothing
+         runs it (CSPC-049, 2026-12). ICA Client files still count. With
          -RemoveDotNet8 and no blockers, runs Remove-DotNetEolChannel.ps1
          -DotNet8 -RemoveStaleFolders (stage it beside this script). That
          also removes the swidtag and Package Cache leftovers Tenable reads
@@ -302,6 +306,17 @@ function Get-RuntimeConfigNet8Need {
     return $null
 }
 
+function Test-CitrixInstallerCacheConfig {
+    # True for CWAInstaller.runtimeconfig.json in a Citrix installer cache
+    # folder, <Program Files>\Citrix\Ctx-<GUID> or \Citrix Workspace <version>.
+    # CWA's setup leaves these behind; nothing runs them, so they do not need
+    # .NET 8 (CSPC-049, CSPC-050). RelativePath is below the Program Files root.
+    # ICA Client and any other folder still count.
+    param([string]$RelativePath)
+    $guid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+    return ($RelativePath -match ('(?i)^[\\/]?Citrix[\\/](Ctx-\{?' + $guid + '\}?|Citrix Workspace \d[\d.]*)[\\/]CWAInstaller\.runtimeconfig\.json$'))
+}
+
 function ConvertTo-PeArch {
     param([int]$Machine)
     switch ($Machine) {
@@ -383,6 +398,42 @@ function Get-PeMachine {
             return [int]$br.ReadUInt16()
         } finally { $fs.Close() }
     } catch { return 0 }
+}
+
+function Find-Net8Apps {
+    # Framework-dependent apps bound to an 8.x shared framework, as objects:
+    # Path, Framework, Arch (from the apphost .exe beside the runtimeconfig;
+    # '' when there is none), NonBlocker (why it does not block; '' when it
+    # does). The dotnet folders themselves (SDK tools) are left to
+    # Remove-DotNetEolChannel.ps1.
+    $pfDirs = @($env:ProgramFiles)
+    if (${env:ProgramFiles(x86)}) { $pfDirs += ${env:ProgramFiles(x86)} }
+    $dirs = @($pfDirs)
+    foreach ($u in @(Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue)) {
+        $p = $u.FullName + '\AppData\Local\Programs'
+        if (Test-Path $p) { $dirs += $p }
+    }
+    $hits = @()
+    foreach ($d in $dirs) {
+        $root = $null
+        if ($pfDirs -contains $d) { $root = (Get-Item -LiteralPath $d -ErrorAction SilentlyContinue).FullName }
+        foreach ($f in @(Get-ChildItem $d -Recurse -File -Filter '*.runtimeconfig.json' -ErrorAction SilentlyContinue)) {
+            if ($f.FullName -match '\\dotnet\\') { continue }
+            $json = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
+            $need = Get-RuntimeConfigNet8Need -Json $json
+            if (-not $need) { continue }
+            $exe = $f.FullName -replace '\.runtimeconfig\.json$', '.exe'
+            $arch = ''
+            if (Test-Path -LiteralPath $exe) { $arch = ConvertTo-PeArch -Machine (Get-PeMachine -Path $exe) }
+            $non = ''
+            if ($root -and $f.FullName.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -and
+                (Test-CitrixInstallerCacheConfig -RelativePath $f.FullName.Substring($root.Length))) {
+                $non = 'Citrix installer cache'
+            }
+            $hits += [pscustomobject]@{ Path = $f.FullName; Framework = ($need -split ' ')[0]; Need = $need; Arch = $arch; NonBlocker = $non }
+        }
+    }
+    return $hits
 }
 
 function Get-InstallLogErrorLines {
@@ -567,33 +618,6 @@ function Get-DotNet8Folders {
         }
     }
     return $out
-}
-
-function Find-Net8Apps {
-    # Framework-dependent apps bound to an 8.x shared framework, as objects:
-    # Path, Framework, Arch (from the apphost .exe beside the runtimeconfig;
-    # '' when there is none). The dotnet folders themselves (SDK tools) are
-    # left to Remove-DotNetEolChannel.ps1.
-    $dirs = @($env:ProgramFiles)
-    if (${env:ProgramFiles(x86)}) { $dirs += ${env:ProgramFiles(x86)} }
-    foreach ($u in @(Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue)) {
-        $p = $u.FullName + '\AppData\Local\Programs'
-        if (Test-Path $p) { $dirs += $p }
-    }
-    $hits = @()
-    foreach ($d in $dirs) {
-        foreach ($f in @(Get-ChildItem $d -Recurse -File -Filter '*.runtimeconfig.json' -ErrorAction SilentlyContinue)) {
-            if ($f.FullName -match '\\dotnet\\') { continue }
-            $json = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
-            $need = Get-RuntimeConfigNet8Need -Json $json
-            if (-not $need) { continue }
-            $exe = $f.FullName -replace '\.runtimeconfig\.json$', '.exe'
-            $arch = ''
-            if (Test-Path -LiteralPath $exe) { $arch = ConvertTo-PeArch -Machine (Get-PeMachine -Path $exe) }
-            $hits += [pscustomobject]@{ Path = $f.FullName; Framework = ($need -split ' ')[0]; Need = $need; Arch = $arch }
-        }
-    }
-    return $hits
 }
 
 function Find-StagedFile {
@@ -980,7 +1004,10 @@ if ($net8.Count -eq 0) {
     $apps = @()
     foreach ($a in @(Find-Net8Apps)) {
         $archText = $(if ($a.Arch) { $a.Arch } else { 'no apphost' })
-        if (Test-Net8AppUsesInstalled -Framework $a.Framework -Arch $a.Arch -Installed $net8) {
+        if ($a.NonBlocker) {
+            Write-Log ('  Not a blocker: ' + $a.Path + '  [' + $a.Need + ', ' + $archText + ']')
+            Write-Log ('    ' + $a.NonBlocker + ': left behind by a CWA install or upgrade; nothing runs it.')
+        } elseif (Test-Net8AppUsesInstalled -Framework $a.Framework -Arch $a.Arch -Installed $net8) {
             $apps += ($a.Path + '  [' + $a.Need + ', ' + $archText + ']')
         } else {
             Write-Log ('  Not a blocker: ' + $a.Path + '  [' + $a.Need + ', ' + $archText + ']')
