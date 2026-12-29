@@ -2,7 +2,7 @@
 .SYNOPSIS
     Removes Dell SupportAssist (and the product that owns its DTP
     diagnostics folder) so its .NET 8 app files stop blocking .NET 8
-    removal. Keeps Dell SupportAssist OS Recovery Plugin for Dell Update. (v1)
+    removal. Keeps Dell SupportAssist OS Recovery Plugin for Dell Update. (v2)
 
 .DESCRIPTION
     CSPC-041 / CSPC-042 (Citrix Workspace already 2610): the .NET 8
@@ -74,6 +74,9 @@
               kept / protected / held product, an entry with no silent
               uninstall command, or the run budget ran out
           1 = an uninstall or delete failed, or the script could not run
+    Versions:
+      v2 = CSPC-043: Windows Installer component read uses a plain array (a generic List died with Argument types do not match in PowerShell 5.1) and falls back to InstallLocation on any read error.
+      v1 = first release (CSPC-041, CSPC-042).
 #>
 [CmdletBinding()]
 param(
@@ -542,11 +545,12 @@ function Read-DellComponents {
     if ($Fixture) {
         return @($Fixture.Components | ForEach-Object { [pscustomobject]@{ Product = ('' + $_.Product).ToUpperInvariant(); Path = ConvertTo-WinPath $_.Path } })
     }
-    $out = New-Object System.Collections.Generic.List[object]
+    # Plain array, not a generic List: @($list) throws 'Argument types do not match' in Windows PowerShell 5.1.
+    $out = @()
     try {
         $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
         $ud = $base.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData')
-        if (-not $ud) { return @() }
+        if (-not $ud) { return $out }
         foreach ($sid in $ud.GetSubKeyNames()) {
             $comps = $ud.OpenSubKey($sid + '\Components')
             if (-not $comps) { continue }
@@ -558,14 +562,17 @@ function Read-DellComponents {
                     if ($data.IndexOf('\Dell\', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
                     $prod = ConvertFrom-PackedGuid $v
                     if (-not $prod -or $v -eq '00000000000000000000000000000000') { continue }
-                    $out.Add([pscustomobject]@{ Product = $prod; Path = ConvertTo-WinPath ($data.Replace('?', '')) })
+                    $out += [pscustomobject]@{ Product = $prod; Path = ConvertTo-WinPath ($data.Replace('?', '')) }
                 }
                 $k.Close()
             }
             $comps.Close()
         }
-    } catch { Write-Log ('  Could not read Windows Installer components: ' + $_.Exception.Message) -Level WARN }
-    return @($out)
+        return $out
+    } catch {
+        Write-Log ('  Could not read Windows Installer components (owners fall back to InstallLocation): ' + $_.Exception.Message) -Level WARN
+        return @()
+    }
 }
 
 function Read-Services {
@@ -709,7 +716,7 @@ $results = @()
 
 try {
     Write-Log '=============================================='
-    Write-Log ' Remove Dell SupportAssist (v1)'
+    Write-Log ' Remove Dell SupportAssist (v2)'
     Write-Log (' Host    : ' + $env:COMPUTERNAME)
     Write-Log (' Options : IncludeOSRecoveryPlugin=' + $IncludeOSRecoveryPlugin + ' DryRun=' + $DryRun + $(if ($Fixture) { '  (fixture ' + $env:DELL_SA_FIXTURE + ')' } else { '' }))
     Write-Log '=============================================='

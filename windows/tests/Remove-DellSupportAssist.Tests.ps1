@@ -179,6 +179,26 @@ Assert-Eq ($unused -join ',') '' 'every helper is used'
 Assert-Eq (@($tokens | Where-Object { $_.Text -match [char]34 }).Count) 0 'no literal double quote in the script'
 $params = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath + ':' + $_.StaticType.Name })
 Assert-Eq ($params -join ',') 'IncludeOSRecoveryPlugin:SwitchParameter,DryRun:SwitchParameter' 'bare switches only'
+# CSPC-043 (Windows PowerShell 5.1), `return @($out)` on a Generic.List[object] in Read-DellComponents:
+#   [2026-12-29 11:51:56] [ERROR] Unhandled: Argument types do not match (line 568)
+# pwsh 7 does not throw, so check the source instead of running it.
+$genericTypes = @($ast.FindAll({ param($n)
+            ($n -is [System.Management.Automation.Language.TypeExpressionAst] -or $n -is [System.Management.Automation.Language.TypeConstraintAst]) -and
+            $n.TypeName.FullName -match '(?i)Collections\.Generic|^List\b|ArrayList'
+        }, $true) | ForEach-Object { $_.Extent.Text })
+$genericStrings = @($ast.FindAll({ param($n)
+            ($n -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) -and
+            $n.Value -match '(?i)Collections\.Generic|^List\[|ArrayList'
+        }, $true) | ForEach-Object { $_.Extent.Text })
+Assert-Eq (($genericTypes + $genericStrings) -join ',') '' 'no generic List / ArrayList (New-Object or type literal)'
+$toArray = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and ('' + $n.Member.Value) -in @('ToArray', 'Add') }, $true) | ForEach-Object { $_.Extent.Text })
+Assert-Eq ($toArray -join ',') '' 'no .Add() / .ToArray() collection calls'
+$readDell = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Read-DellComponents' }, $true)
+$tryStmt = $readDell.Find({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] }, $true)
+$outsideTry = @($readDell.Body.EndBlock.Statements | Where-Object { $_ -isnot [System.Management.Automation.Language.TryStatementAst] -and $_ -isnot [System.Management.Automation.Language.IfStatementAst] -and $_.Extent.Text -notmatch '^\$out = @\(\)$' } | ForEach-Object { $_.Extent.Text })
+Assert-Eq ($outsideTry -join ' | ') '' 'Read-DellComponents: registry read and return are inside try/catch'
+Assert-Eq (@($tryStmt.CatchClauses[0].Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.ReturnStatementAst] }, $true)).Count -gt 0) 'True' 'Read-DellComponents: catch returns an empty result'
+
 $gateLine = @($tokens | Where-Object { $_.Text -eq 'DELL_SA_DOTSOURCE' -or $_.Text -match 'DELL_SA_DOTSOURCE' })[0].Extent.StartLineNumber
 $firstRuntime = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in @('Write-Log', 'Read-ArpEntries') }, $true) | ForEach-Object { $_.Extent.StartLineNumber } | Sort-Object)[0]
 Assert-Eq ($gateLine -lt $firstRuntime) 'True' 'test gate comes before any runtime call'
