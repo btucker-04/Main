@@ -1,0 +1,187 @@
+# Unit tests for Remove-DellSupportAssist.ps1 decision helpers.
+# Run: pwsh -NoProfile -File windows/tests/Remove-DellSupportAssist.Tests.ps1
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$scriptPath = Join-Path (Split-Path -Parent $here) 'Remove-DellSupportAssist.ps1'
+$env:DELL_SA_DOTSOURCE = '1'
+. $scriptPath
+$failed = 0
+function Assert-Eq {
+    param($Actual, $Expected, [string]$Name)
+    if ("$Actual" -ne "$Expected") {
+        Write-Host "FAIL $Name : got '$Actual' expected '$Expected'"
+        $script:failed++
+    } else {
+        Write-Host "OK   $Name"
+    }
+}
+$dq = [string][char]34
+$roots = @('C:\Program Files', 'C:\Program Files (x86)')
+
+# --- Product matching and keep-list -------------------------------------------
+foreach ($n in @('Dell SupportAssist', 'Dell SupportAssist for Business PCs', 'Dell SupportAssist for Home PCs', 'Dell SupportAssist Remediation', 'Dell SupportAssist PC Analytics')) {
+    Assert-Eq (Get-DellEntryAction -Name $n -Publisher 'Dell Inc.' -IsOwner $false -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Remove' ('remove: ' + $n)
+}
+$osr = 'Dell SupportAssist OS Recovery Plugin for Dell Update'
+Assert-Eq (Get-DellEntryAction -Name $osr -Publisher 'Dell Inc.' -IsOwner $false -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Keep' 'OS Recovery plugin kept by default'
+Assert-Eq (Get-DellEntryAction -Name $osr -Publisher 'Dell Inc.' -IsOwner $true -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Keep' 'OS Recovery plugin kept even when it owns a target folder'
+Assert-Eq (Get-DellEntryAction -Name $osr -Publisher 'Dell Inc.' -IsOwner $false -IncludeOSRecovery $true -SharedUsersInstalled $false) 'Remove' 'OS Recovery plugin removed with -IncludeOSRecoveryPlugin'
+foreach ($n in @('Dell Command | Update', 'Dell Command | Update for Windows Universal', 'Dell Command | Configure', 'Dell Update', 'Dell Update for Windows Universal',
+        'Dell Update - SupportAssist Update Plugin', 'Dell Optimizer', 'Dell Optimizer Core', 'Dell Power Manager Service', 'Dell ControlVault Host Components Installer 64 bit',
+        'Realtek Audio Driver', 'Dell Touchpad Drivers')) {
+    $a = Get-DellEntryAction -Name $n -Publisher 'Dell Inc.' -IsOwner $true -IncludeOSRecovery $true -SharedUsersInstalled $false
+    Assert-Eq ($a -ne 'Remove') 'True' ('never removed: ' + $n + ' (' + $a + ')')
+}
+Assert-Eq (Get-DellEntryAction -Name 'Dell Command | Update' -Publisher 'Dell Inc.' -IsOwner $true -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Protected' 'protected owner'
+Assert-Eq (Get-DellEntryAction -Name 'Dell SupportAssist' -Publisher 'Contoso' -IsOwner $false -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Ignore' 'publisher must be Dell'
+Assert-Eq (Get-DellEntryAction -Name 'Dell SupportAssist' -Publisher 'Dell Technologies' -IsOwner $false -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Remove' 'Dell Technologies publisher'
+Assert-Eq (Get-DellEntryAction -Name 'Dell Core Services' -Publisher 'Dell Inc.' -IsOwner $true -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Remove' 'owner of DiagnosticsSubAgent removed'
+Assert-Eq (Get-DellEntryAction -Name 'Dell Core Services' -Publisher 'Dell Inc.' -IsOwner $true -IncludeOSRecovery $false -SharedUsersInstalled $true) 'Hold' 'shared platform held while Dell Optimizer uses it'
+Assert-Eq (Get-DellEntryAction -Name 'Dell Core Services' -Publisher 'Dell Inc.' -IsOwner $false -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Ignore' 'non-owner, non-SupportAssist ignored'
+Assert-Eq (Get-DellEntryAction -Name 'Dell Digital Delivery Services' -Publisher 'Dell Inc.' -IsOwner $false -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Ignore' 'other Dell app ignored'
+
+# --- Packed GUIDs, product codes ---------------------------------------------
+Assert-Eq (ConvertFrom-PackedGuid '98C9560E672D77B45ACE8A2F0F247EF8') '{E0659C89-D276-4B77-A5EC-A8F2F042E78F}' 'packed GUID'
+Assert-Eq (ConvertFrom-PackedGuid '98c9560e672d77b45ace8a2f0f247ef8') '{E0659C89-D276-4B77-A5EC-A8F2F042E78F}' 'packed GUID lower case'
+Assert-Eq (ConvertFrom-PackedGuid 'C:\x') '' 'not a packed GUID'
+Assert-Eq (Get-MsiProductCode -KeyName '{a73d9a16-c22b-4a2c-8d70-affdd50e2a72}' -UninstallString '') '{A73D9A16-C22B-4A2C-8D70-AFFDD50E2A72}' 'code from key name'
+Assert-Eq (Get-MsiProductCode -KeyName 'Dell SupportAssist' -UninstallString 'MsiExec.exe /X{46A18083-9AD3-4BA5-B451-2F690D0C7C89}') '{46A18083-9AD3-4BA5-B451-2F690D0C7C89}' 'code from msiexec string'
+Assert-Eq (Get-MsiProductCode -KeyName 'x' -UninstallString ($dq + 'C:\ProgramData\Package Cache\{ec40a028-983b-4213-af2c-77ed6f6fe1d5}\DellUpdateSupportAssistPlugin.exe' + $dq + ' /uninstall')) '' 'no code from a bundle path'
+
+# --- Uninstall command building ----------------------------------------------
+$msiexec = 'C:\Windows\System32\msiexec.exe'
+$sa4 = [pscustomobject]@{ KeyName = '{A73D9A16-C22B-4A2C-8D70-AFFDD50E2A72}'; UninstallString = 'MsiExec.exe /X{A73D9A16-C22B-4A2C-8D70-AFFDD50E2A72}'; QuietUninstallString = '' }
+$c = Get-UninstallCommand -Entry $sa4 -MsiExe $msiexec -MsiLog 'C:\Logs\CompoSecure\DellSupportAssist_msi_1.log'
+Assert-Eq $c.Kind 'MSI' 'SupportAssist 4.x is MSI'
+Assert-Eq $c.Path $msiexec 'msiexec by full path'
+Assert-Eq $c.Arguments '/x {A73D9A16-C22B-4A2C-8D70-AFFDD50E2A72} /qn /norestart REBOOT=ReallySuppress /l*v C:\Logs\CompoSecure\DellSupportAssist_msi_1.log' 'MSI arguments'
+$modify = [pscustomobject]@{ KeyName = '{3ED468C2-2235-4747-90AD-A7A34F0FE70A}'; UninstallString = 'MsiExec.exe /I{3ED468C2-2235-4747-90AD-A7A34F0FE70A}'; QuietUninstallString = '' }
+Assert-Eq (Get-UninstallCommand -Entry $modify -MsiExe $msiexec -MsiLog '').Arguments '/x {3ED468C2-2235-4747-90AD-A7A34F0FE70A} /qn /norestart REBOOT=ReallySuppress' 'msiexec /I entry still uninstalls with /x'
+$rem = [pscustomobject]@{
+    KeyName = '{3c7a4bc1-7c12-40a9-be55-a4a2c1b415bd}'
+    UninstallString = $dq + 'C:\ProgramData\Package Cache\{3c7a4bc1-7c12-40a9-be55-a4a2c1b415bd}\DellSupportAssistRemediationServiceInstaller.exe' + $dq + ' /uninstall'
+    QuietUninstallString = $dq + 'C:\ProgramData\Package Cache\{3c7a4bc1-7c12-40a9-be55-a4a2c1b415bd}\DellSupportAssistRemediationServiceInstaller.exe' + $dq + ' /uninstall /quiet'
+}
+$c = Get-UninstallCommand -Entry $rem -MsiExe $msiexec -MsiLog 'x.log'
+Assert-Eq $c.Kind 'EXE' 'Remediation bundle is EXE'
+Assert-Eq $c.Path 'C:\ProgramData\Package Cache\{3c7a4bc1-7c12-40a9-be55-a4a2c1b415bd}\DellSupportAssistRemediationServiceInstaller.exe' 'bundle path unquoted'
+Assert-Eq $c.Arguments '/uninstall /quiet /norestart' 'bundle arguments get /norestart'
+$remNoQuiet = [pscustomobject]@{ KeyName = $rem.KeyName; UninstallString = $rem.UninstallString; QuietUninstallString = '' }
+Assert-Eq (Get-UninstallCommand -Entry $remNoQuiet -MsiExe $msiexec -MsiLog '').Arguments '/uninstall /quiet /norestart' 'bundle without QuietUninstallString'
+$nsis = [pscustomobject]@{ KeyName = 'PC-Doctor for Windows'; UninstallString = 'C:\Program Files\Dell\SupportAssist\uninstaller.exe /arp'; QuietUninstallString = '' }
+$c = Get-UninstallCommand -Entry $nsis -MsiExe $msiexec -MsiLog ''
+Assert-Eq ($c.Kind + '|' + $c.Path + '|' + $c.Arguments) 'EXE|C:\Program Files\Dell\SupportAssist\uninstaller.exe|/arp /S' 'old SupportAssist uninstaller.exe gets /S'
+$nsis2 = [pscustomobject]@{ KeyName = 'SupportAssistAgent'; UninstallString = $dq + 'C:\Program Files\Dell\SupportAssistAgent\bin\SupportAssistUninstaller.exe' + $dq; QuietUninstallString = '' }
+Assert-Eq (Get-UninstallCommand -Entry $nsis2 -MsiExe $msiexec -MsiLog '').Arguments '/S' 'SupportAssistUninstaller.exe /S'
+$unknown = [pscustomobject]@{ KeyName = 'Foo'; UninstallString = 'C:\Program Files\Dell\Foo\setup.exe -remove'; QuietUninstallString = '' }
+Assert-Eq (Get-UninstallCommand -Entry $unknown -MsiExe $msiexec -MsiLog '').Kind 'NONE' 'unknown EXE: no guessed switches'
+$bare = [pscustomobject]@{ KeyName = '{900D0BCD-0B86-4DAA-B639-89BE70449569}'; UninstallString = ''; QuietUninstallString = '' }
+Assert-Eq (Get-UninstallCommand -Entry $bare -MsiExe $msiexec -MsiLog '').Kind 'MSI' 'GUID key with no strings is MSI'
+Assert-Eq ((Split-CommandLine ($dq + 'C:\a b\x.exe')).Arguments) '' 'quoted exe, no arguments'
+Assert-Eq (Add-MissingSwitch '/uninstall /QUIET' @('/quiet', '/norestart')) '/uninstall /QUIET /norestart' 'switch match is case-insensitive'
+
+# --- Path safety --------------------------------------------------------------
+Assert-Eq (Test-SafeRemovalPath -Path 'C:\Program Files\Dell\SupportAssistAgent' -Roots $roots) 'True' 'SupportAssistAgent is removable'
+Assert-Eq (Test-SafeRemovalPath -Path 'c:\program files\dell\dtp\diagnosticssubagent\' -Roots $roots) 'True' 'DiagnosticsSubAgent, any case, trailing slash'
+Assert-Eq (Test-SafeRemovalPath -Path 'C:\Program Files (x86)\Dell\SupportAssistAgent' -Roots $roots) 'True' 'x86 SupportAssistAgent'
+foreach ($p in @('C:\Program Files\Dell', 'C:\Program Files\Dell\DTP', 'C:\Program Files', 'C:\', '', 'C:\Program Files\Dell\CommandUpdate',
+        'C:\Program Files\Dell\SupportAssistAgent\..', 'C:\Program Files\Dell\SupportAssistAgent\bin', 'C:\Program Files\Dell\DTP\InstrumentationSubAgent')) {
+    Assert-Eq (Test-SafeRemovalPath -Path $p -Roots $roots) 'False' ('not removable: ' + $p)
+}
+Assert-Eq (Test-PathUnder -Path 'C:\Program Files\Dell\SupportAssistAgentX\a.exe' -Folder 'C:\Program Files\Dell\SupportAssistAgent') 'False' 'prefix is not enough'
+Assert-Eq (Test-PathUnder -Path '/tmp/fx/Program Files/Dell/DTP/x' -Folder '\tmp\fx\Program Files\Dell\DTP') 'True' 'either separator'
+Assert-Eq (Test-BroadInstallLocation -Location 'C:\Program Files\Dell\' -Roots $roots) 'True' 'Dell root is too broad to prove ownership'
+Assert-Eq (Test-BroadInstallLocation -Location 'C:\Program Files\Dell\SupportAssistAgent\' -Roots $roots) 'False' 'product folder proves ownership'
+
+# --- Ownership and plan (CSPC-041 shape) ---------------------------------------
+$diag = 'C:\Program Files\Dell\DTP\DiagnosticsSubAgent'
+$saa = 'C:\Program Files\Dell\SupportAssistAgent'
+$folders = Get-TargetFolders -Roots $roots
+Assert-Eq $folders.Count 4 'two target folders per Program Files root'
+$comps = @(
+    [pscustomobject]@{ Product = '{A73D9A16-C22B-4A2C-8D70-AFFDD50E2A72}'; Path = $saa + '\bin\SupportAssistAgent.exe' },
+    [pscustomobject]@{ Product = '{11111111-2222-3333-4444-555555555555}'; Path = $diag + '\Dell.TechHub.Diagnostics.SubAgent.exe' },
+    [pscustomobject]@{ Product = '{900D0BCD-0B86-4DAA-B639-89BE70449569}'; Path = 'C:\Program Files\Dell\SARemediation\plugin\OSRecovery\Dell.OSRecovery.dll' }
+)
+Assert-Eq ((Get-OwnerCodesForFile -File ($diag + '\Battery\BatteryDiagnosticWrapper.runtimeconfig.json') -Root 'C:\Program Files\Dell' -Components $comps) -join ',') '{11111111-2222-3333-4444-555555555555}' 'file owner found by walking up'
+Assert-Eq (@(Get-OwnerCodesForFile -File 'C:\Program Files\Dell\Other\x.runtimeconfig.json' -Root 'C:\Program Files\Dell' -Components $comps).Count) 0 'no owner above the Dell root'
+$entries = @(
+    [pscustomobject]@{ DisplayName = 'Dell SupportAssist'; Publisher = 'Dell Inc.'; KeyName = '{A73D9A16-C22B-4A2C-8D70-AFFDD50E2A72}'; UninstallString = 'MsiExec.exe /X{A73D9A16-C22B-4A2C-8D70-AFFDD50E2A72}'; InstallLocation = '' },
+    [pscustomobject]@{ DisplayName = 'Dell Core Services'; Publisher = 'Dell Inc.'; KeyName = '{11111111-2222-3333-4444-555555555555}'; UninstallString = 'MsiExec.exe /X{11111111-2222-3333-4444-555555555555}'; InstallLocation = '' },
+    [pscustomobject]@{ DisplayName = 'Dell Core Services'; Publisher = 'Dell Inc.'; KeyName = '{bbbbbbbb-2222-3333-4444-555555555555}'; UninstallString = $dq + 'C:\ProgramData\Package Cache\{bbbbbbbb-2222-3333-4444-555555555555}\CoreServices.exe' + $dq + ' /uninstall'; InstallLocation = '' },
+    [pscustomobject]@{ DisplayName = $osr; Publisher = 'Dell Inc.'; KeyName = '{900D0BCD-0B86-4DAA-B639-89BE70449569}'; UninstallString = 'MsiExec.exe /X{900D0BCD-0B86-4DAA-B639-89BE70449569}'; InstallLocation = '' },
+    [pscustomobject]@{ DisplayName = 'Dell Command | Update'; Publisher = 'Dell Inc.'; KeyName = '{5669AB71-1302-4412-8DA1-CB69CD7B7324}'; UninstallString = 'MsiExec.exe /X{5669AB71-1302-4412-8DA1-CB69CD7B7324}'; InstallLocation = 'C:\Program Files\Dell\CommandUpdate\' }
+)
+$plan = @(Get-DellPlan -Entries $entries -Folders $folders -Components $comps -Roots $roots -IncludeOSRecovery $false)
+Assert-Eq (($plan | ForEach-Object { $_.Entry.DisplayName + '=' + $_.Action }) -join '; ') ('Dell SupportAssist=Remove; Dell Core Services=Remove; Dell Core Services=Remove; ' + $osr + '=Keep; Dell Command | Update=Protected') 'plan actions'
+Assert-Eq ($plan[2].Owns -join ',') $diag 'bundle shares ownership with its MSI child of the same name'
+Assert-Eq (Get-FolderFate -Plan $plan -Folder $diag).Delete 'True' 'DiagnosticsSubAgent deleted when its owner is removed'
+$plan2 = @(Get-DellPlan -Entries ($entries + [pscustomobject]@{ DisplayName = 'Dell Optimizer'; Publisher = 'Dell Inc.'; KeyName = 'x'; UninstallString = ''; InstallLocation = '' }) -Folders $folders -Components $comps -Roots $roots -IncludeOSRecovery $false)
+$f2 = Get-FolderFate -Plan $plan2 -Folder $diag
+Assert-Eq ($f2.Delete.ToString() + '|' + ($f2.Staying -join ',')) 'False|Dell Core Services (Hold)' 'Dell Optimizer installed: Core Services held, folder kept'
+
+# --- .NET 8 runtimeconfig and fates --------------------------------------------
+$uiHelper = '{ ' + $dq + 'runtimeOptions' + $dq + ': { ' + $dq + 'tfm' + $dq + ': ' + $dq + 'net8.0' + $dq + ', ' + $dq + 'framework' + $dq + ': { ' + $dq + 'name' + $dq + ': ' + $dq + 'Microsoft.NETCore.App' + $dq + ', ' + $dq + 'version' + $dq + ': ' + $dq + '8.0.0' + $dq + ' } } }'
+Assert-Eq (Get-RuntimeConfigNet8Need -Json $uiHelper) 'Microsoft.NETCore.App 8.0.0' 'UIHelper runtimeconfig needs .NET 8'
+Assert-Eq (Get-RuntimeConfigNet8Need -Json $uiHelper.Replace('8.0.0', '10.0.0')) '' '.NET 10 is not a blocker'
+Assert-Eq (Get-RuntimeConfigNet8Need -Json $uiHelper.Replace('} } }', '}, ' + $dq + 'rollForward' + $dq + ': ' + $dq + 'LatestMajor' + $dq + ' } }')) '' 'LatestMajor is not a blocker'
+$keep = [pscustomobject]@{ Entry = [pscustomobject]@{ DisplayName = $osr }; Action = 'Keep' }
+$gone = [pscustomobject]@{ Entry = [pscustomobject]@{ DisplayName = 'Dell SupportAssist' }; Action = 'Remove' }
+$prot = [pscustomobject]@{ Entry = [pscustomobject]@{ DisplayName = 'Dell Optimizer' }; Action = 'Protected' }
+$r = Get-Net8ConfigFate -Owners @($gone) -InDeletedFolder $false -AfterRun $false
+Assert-Eq ($r.Remains.ToString() + '|' + $r.Reason) 'False|removed with Dell SupportAssist' 'planned: removed with owner'
+$r = Get-Net8ConfigFate -Owners @($keep) -InDeletedFolder $true -AfterRun $false
+Assert-Eq ($r.Remains.ToString() + '|' + $r.Reason) ('True|owned by ' + $osr + ' (kept)') 'names the kept OS Recovery plugin'
+$r = Get-Net8ConfigFate -Owners @($prot) -InDeletedFolder $false -AfterRun $false
+Assert-Eq ($r.Remains.ToString() + '|' + $r.Reason) 'True|owned by Dell Optimizer (Protected), not removed' 'protected owner remains'
+Assert-Eq (Get-Net8ConfigFate -Owners @() -InDeletedFolder $true -AfterRun $false).Remains 'False' 'orphan in a deleted folder goes'
+Assert-Eq (Get-Net8ConfigFate -Owners @() -InDeletedFolder $false -AfterRun $false).Reason 'no installed product owns it; delete it by hand' 'orphan elsewhere needs a human'
+Assert-Eq (Get-Net8ConfigFate -Owners @($gone) -InDeletedFolder $true -AfterRun $true).Remains 'True' 'after the run, a file still on disk remains'
+
+# --- Processes and services ----------------------------------------------------
+$procs = @(
+    [pscustomobject]@{ Id = 1; Name = 'Dell.SupportAssist.Client.UIHelper.exe'; Path = $saa + '\bin\Dell.SupportAssist.Client.UIHelper.exe' },
+    [pscustomobject]@{ Id = 2; Name = 'Dell.TechHub.Diagnostics.SubAgent.exe'; Path = 'c:\program files\dell\dtp\diagnosticssubagent\Dell.TechHub.Diagnostics.SubAgent.exe' },
+    [pscustomobject]@{ Id = 3; Name = 'Dell.TechHub.Instrumentation.SubAgent.exe'; Path = 'C:\Program Files\Dell\DTP\InstrumentationSubAgent\x.exe' },
+    [pscustomobject]@{ Id = 4; Name = 'System'; Path = '' }
+)
+Assert-Eq ((Select-ProcessesInFolder -Processes $procs -Folder $diag | ForEach-Object { $_.Id }) -join ',') '2' 'only processes inside the folder'
+$svcs = @(
+    [pscustomobject]@{ Name = 'SupportAssistAgent'; State = 'Running'; Path = $dq + $saa + '\bin\SupportAssistAgent.exe' + $dq },
+    [pscustomobject]@{ Name = 'DellTechHub'; State = 'Running'; Path = $dq + 'C:\Program Files\Dell\DTP\Dell.TechHub.exe' + $dq },
+    [pscustomobject]@{ Name = 'DellClientManagementService'; State = 'Running'; Path = $dq + 'C:\Program Files (x86)\Dell\UpdateService\ServiceShell.exe' + $dq },
+    [pscustomobject]@{ Name = 'DiagSub'; State = 'Running'; Path = $diag + '\Dell.TechHub.Diagnostics.SubAgent.exe -service' }
+)
+Assert-Eq ((Select-ServicesToStop -Services $svcs -Folders @($diag) -Names $ServiceNames | ForEach-Object { $_.Name }) -join ',') 'SupportAssistAgent,DiagSub' 'SupportAssist services only; Dell Update service untouched'
+
+# --- Outcomes and relaunch -----------------------------------------------------
+Assert-Eq (Get-UninstallExitMeaning 1605) 'product not installed (already gone)' '1605'
+Assert-Eq (Get-UninstallExitMeaning $null) 'UNKNOWN (no exit code)' 'blank exit code is unknown'
+Assert-Eq (Get-FinalExitCode -Failed $false -NeedsHuman $true -Reboot $true) '2' 'needs a human beats reboot'
+Assert-Eq (Get-FinalExitCode -Failed $false -NeedsHuman $false -Reboot $true) '3010' 'reboot'
+Assert-Eq (Get-FinalExitCode -Failed $true -NeedsHuman $true -Reboot $false) '1' 'failure wins'
+Assert-Eq (Test-Needs64BitRelaunch -Is64BitOS $true -Is64BitProcess $false) 'True' '32-bit agent on 64-bit OS relaunches'
+$r = Get-RelaunchArguments -ScriptPath 'C:\s.ps1' -Bound @{ IncludeOSRecoveryPlugin = [switch]$true; DryRun = [switch]$false }
+Assert-Eq ($r -join ' ') '-NoProfile -ExecutionPolicy Bypass -File C:\s.ps1 -IncludeOSRecoveryPlugin' 'relaunch arguments'
+
+# --- Parse / AST checks --------------------------------------------------------
+$tokens = $null; $parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+Assert-Eq $parseErrors.Count 0 'script parses'
+$defined = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
+$called = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) |
+    ForEach-Object { $_.GetCommandName() } | Where-Object { $_ -match '^[A-Za-z0-9]+-[A-Za-z0-9]+$' } | Sort-Object -Unique)
+$windowsOnly = @('Get-CimInstance')
+$unknownCmds = @($called | Where-Object { $defined -notcontains $_ -and $windowsOnly -notcontains $_ -and -not (Get-Command $_ -ErrorAction SilentlyContinue) })
+Assert-Eq ($unknownCmds -join ',') '' 'every Verb-Noun command the script calls exists'
+$unused = @($defined | Where-Object { $d = $_; @($called | Where-Object { $_ -eq $d }).Count -eq 0 })
+Assert-Eq ($unused -join ',') '' 'every helper is used'
+Assert-Eq (@($tokens | Where-Object { $_.Text -match [char]34 }).Count) 0 'no literal double quote in the script'
+$params = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath + ':' + $_.StaticType.Name })
+Assert-Eq ($params -join ',') 'IncludeOSRecoveryPlugin:SwitchParameter,DryRun:SwitchParameter' 'bare switches only'
+$gateLine = @($tokens | Where-Object { $_.Text -eq 'DELL_SA_DOTSOURCE' -or $_.Text -match 'DELL_SA_DOTSOURCE' })[0].Extent.StartLineNumber
+$firstRuntime = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in @('Write-Log', 'Read-ArpEntries') }, $true) | ForEach-Object { $_.Extent.StartLineNumber } | Sort-Object)[0]
+Assert-Eq ($gateLine -lt $firstRuntime) 'True' 'test gate comes before any runtime call'
+
+if ($failed -gt 0) { Write-Host "$failed test(s) failed"; exit 1 }
+Write-Host 'All tests passed'
