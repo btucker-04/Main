@@ -478,8 +478,10 @@ if ($Fixture -and $Fixture.LogDir) { $LogDir = '' + $Fixture.LogDir }
 $Stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $LogFile = Join-Path $LogDir ('DellSupportAssist_' + $Stamp + '.log')
 if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
-$MsiExe = $env:WINDIR + '\System32\msiexec.exe'
-$ScExe = $env:WINDIR + '\System32\sc.exe'
+$WinDir = $env:WINDIR
+if (-not $WinDir) { $WinDir = 'C:\Windows' }
+$MsiExe = $WinDir + '\System32\msiexec.exe'
+$ScExe = $WinDir + '\System32\sc.exe'
 if ($Fixture) {
     $ProgramFilesRoots = @($Fixture.ProgramFiles, $Fixture.ProgramFilesX86)
 } else {
@@ -746,7 +748,7 @@ try {
 
     $toRemove = @($plan | Where-Object { $_.Action -eq 'Remove' })
     foreach ($row in ($plan | Where-Object { $_.Action -eq 'Keep' })) { $results += 'KEPT     ' + $row.Entry.DisplayName + ' ' + $row.Entry.DisplayVersion + ' (pass -IncludeOSRecoveryPlugin to remove it)' }
-    foreach ($row in ($plan | Where-Object { $_.Action -eq 'Protected' })) { $results += 'KEPT     ' + $row.Entry.DisplayName + ' ' + $row.Entry.DisplayVersion + ' (never touched; owns ' + ($row.Owns -join ', ') + ')' }
+    foreach ($row in ($plan | Where-Object { $_.Action -eq 'Protected' })) { $results += 'KEPT     ' + $row.Entry.DisplayName + ' ' + $row.Entry.DisplayVersion + ' (never touched' + $(if ($row.Owns.Count) { '; owns ' + ($row.Owns -join ', ') } else { '' }) + ')' }
     foreach ($row in ($plan | Where-Object { $_.Action -eq 'Hold' })) { $results += 'HELD     ' + $row.Entry.DisplayName + ' ' + $row.Entry.DisplayVersion + ' (shared Dell platform, other Dell apps use it)' }
 
     # ---- 2. Stop services and processes -------------------------------------
