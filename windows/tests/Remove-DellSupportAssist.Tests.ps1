@@ -37,7 +37,7 @@ Assert-Eq (Get-DellEntryAction -Name 'Dell SupportAssist' -Publisher 'Contoso' -
 Assert-Eq (Get-DellEntryAction -Name 'Dell SupportAssist' -Publisher 'Dell Technologies' -IsOwner $false -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Remove' 'Dell Technologies publisher'
 Assert-Eq (Get-DellEntryAction -Name 'Dell Core Services' -Publisher 'Dell Inc.' -IsOwner $true -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Remove' 'owner of DiagnosticsSubAgent removed'
 Assert-Eq (Get-DellEntryAction -Name 'Dell Core Services' -Publisher 'Dell Inc.' -IsOwner $true -IncludeOSRecovery $false -SharedUsersInstalled $true) 'Hold' 'shared platform held while Dell Optimizer uses it'
-Assert-Eq (Get-DellEntryAction -Name 'Dell Core Services' -Publisher 'Dell Inc.' -IsOwner $false -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Ignore' 'non-owner, non-SupportAssist ignored'
+Assert-Eq (Get-DellEntryAction -Name 'Dell Core Services' -Publisher 'Dell Inc.' -IsOwner $false -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Remove' 'v5: Core Services removed by default, owner or not'
 Assert-Eq (Get-DellEntryAction -Name 'Dell Digital Delivery Services' -Publisher 'Dell Inc.' -IsOwner $false -IncludeOSRecovery $false -SharedUsersInstalled $false) 'Ignore' 'other Dell app ignored'
 
 # --- Packed GUIDs, product codes ---------------------------------------------
@@ -119,7 +119,7 @@ Assert-Eq ($plan[2].Owns -join ',') $diag 'bundle shares ownership with its MSI 
 Assert-Eq (Get-FolderFate -Plan $plan -Folder $diag).Delete 'True' 'DiagnosticsSubAgent deleted when its owner is removed'
 $plan2 = @(Get-DellPlan -Entries ($entries + [pscustomobject]@{ DisplayName = 'Dell Optimizer'; Publisher = 'Dell Inc.'; KeyName = 'x'; UninstallString = ''; InstallLocation = '' }) -Folders $folders -Components $comps -Roots $roots -IncludeOSRecovery $false)
 $f2 = Get-FolderFate -Plan $plan2 -Folder $diag
-Assert-Eq ($f2.Delete.ToString() + '|' + ($f2.Staying -join ',')) 'False|Dell Core Services (Hold)' 'Dell Optimizer installed: Core Services held, folder kept'
+Assert-Eq ($f2.Delete.ToString() + '|' + ($f2.Staying -join ',')) 'False|Dell Core Services (Hold: used by Dell Optimizer)' 'Dell Optimizer installed: Core Services held, folder kept'
 
 # --- .NET 8 runtimeconfig and fates --------------------------------------------
 $uiHelper = '{ ' + $dq + 'runtimeOptions' + $dq + ': { ' + $dq + 'tfm' + $dq + ': ' + $dq + 'net8.0' + $dq + ', ' + $dq + 'framework' + $dq + ': { ' + $dq + 'name' + $dq + ': ' + $dq + 'Microsoft.NETCore.App' + $dq + ', ' + $dq + 'version' + $dq + ': ' + $dq + '8.0.0' + $dq + ' } } }'
@@ -222,7 +222,7 @@ $csPlan = @(Get-DellPlan -Entries @($csEntry, $optEntry) -Folders $folders -Comp
 $inst = $dell + '\DTP\InstrumentationSubAgent'
 $o = @(Get-FolderOwners -Folder $inst -Root $dell -Plan $csPlan -Arp @($csEntry, $optEntry) -Components $csComps -Roots $roots)
 $d = Get-LeftoverDecision -Folder $inst -Roots $roots -TargetFolders $folders -OwnersNow $o -OwnersBefore $o
-Assert-Eq ($d.Delete.ToString() + '|' + $d.Reason) 'False|owned by Dell Core Services (Hold)' 'held Core Services keeps its DTP subagent'
+Assert-Eq ($d.Delete.ToString() + '|' + $d.Reason) 'False|owned by Dell Core Services (Hold: used by Dell Optimizer)' 'held Core Services keeps its DTP subagent'
 $ana = $dell + '\DTP\AnalyticsSubAgent'
 $o = @(Get-FolderOwners -Folder $ana -Root $dell -Plan $csPlan -Arp @($csEntry, $optEntry) -Components $csComps -Roots $roots)
 Assert-Eq (Get-LeftoverDecision -Folder $ana -Roots $roots -TargetFolders $folders -OwnersNow $o -OwnersBefore $o).Kind 'Kept' 'held Core Services files elsewhere in DTP keep a sibling subagent'
@@ -272,6 +272,105 @@ Assert-Eq (Get-FinalExitCode -Failed $true -NeedsHuman $true -Reboot $false) '1'
 Assert-Eq (Test-Needs64BitRelaunch -Is64BitOS $true -Is64BitProcess $false) 'True' '32-bit agent on 64-bit OS relaunches'
 $r = Get-RelaunchArguments -ScriptPath 'C:\s.ps1' -Bound @{ IncludeOSRecoveryPlugin = [switch]$true; DryRun = [switch]$false }
 Assert-Eq ($r -join ' ') '-NoProfile -ExecutionPolicy Bypass -File C:\s.ps1 -IncludeOSRecoveryPlugin' 'relaunch arguments'
+
+# --- v5, CSLT-139 rerun (12/30 08:20): v3 kept every folder and exited 2 ------
+# The 8 .NET 8 runtimeconfigs were owned by two installed products with hidden
+# uninstall entries: Dell Core Services (DTP\AnalyticsSubAgent, DataManagerSubAgent,
+# InstrumentationSubAgent, TechHub, MyDell\Manager) and Dell Connected Service
+# Delivery SubAgent (Dell Connected Service Delivery\SubAgent).
+$csdName = 'Dell Connected Service Delivery SubAgent'
+$csCode5 = '{D3C5C0DE-0000-4000-8000-000000000001}'
+$csdCode = '{D3C5C0DE-0000-4000-8000-000000000002}'
+Assert-Eq (Get-DellEntryAction -Name $csdName -Publisher 'Dell Inc.' -IsOwner $false -IncludeOSRecovery $false -SharedUsersInstalled $true -DcuVersion '5.7.2') 'Remove' 'CSD SubAgent always removed'
+Assert-Eq (Get-DellEntryAction -Name 'Dell Core Services' -Publisher 'Dell Inc.' -IsOwner $false -IncludeOSRecovery $false -SharedUsersInstalled $false -DcuVersion '') 'Remove' 'Core Services removed with no DCU 5.5+'
+Assert-Eq (Get-DellEntryAction -Name 'Dell Core Services' -Publisher 'Dell Inc.' -IsOwner $true -IncludeOSRecovery $false -SharedUsersInstalled $false -DcuVersion '5.5.0') 'Exception' 'Core Services kept for DCU 5.5+'
+Assert-Eq (Get-DellEntryAction -Name 'Dell Core Services' -Publisher 'Dell Inc.' -IsOwner $true -IncludeOSRecovery $false -SharedUsersInstalled $true -DcuVersion '') 'Hold' 'Core Services held for Dell Optimizer'
+Assert-Eq (Get-DellEntryAction -Name 'Dell Command | Update' -Publisher 'Dell Inc.' -IsOwner $true -IncludeOSRecovery $true -SharedUsersInstalled $false -DcuVersion '5.5.0') 'Protected' 'DCU itself stays protected'
+Assert-Eq (Get-DellEntryAction -Name $osr -Publisher 'Dell Inc.' -IsOwner $true -IncludeOSRecovery $false -SharedUsersInstalled $false -DcuVersion '') 'Keep' 'OS Recovery plugin still kept by default'
+
+$dcuE = { param($n, $v, $pub = 'Dell Inc.') [pscustomobject]@{ DisplayName = $n; Publisher = $pub; DisplayVersion = $v; KeyName = 'k' + $v; UninstallString = ''; InstallLocation = '' } }
+Assert-Eq (Get-DcuCoreServicesNeed -Entries @()) '' 'no DCU: no Core Services need'
+Assert-Eq (Get-DcuCoreServicesNeed -Entries @((& $dcuE 'Dell Command | Update' '5.4.0'))) '' 'DCU 5.4 does not bundle Core Services'
+Assert-Eq (Get-DcuCoreServicesNeed -Entries @((& $dcuE 'Dell Command | Update' '5.5.0'))) '5.5.0' 'DCU 5.5.0 Classic needs it'
+Assert-Eq (Get-DcuCoreServicesNeed -Entries @((& $dcuE 'Dell Command | Update' '5.5.0'), (& $dcuE 'Dell Command | Update for Windows Universal' '5.7.2'))) '5.7.2' 'highest DCU (Universal 5.7.2) named'
+Assert-Eq (Get-DcuCoreServicesNeed -Entries @((& $dcuE 'Dell Command | Update Windows Universal Application' '5.10.1'))) '5.10.1' 'versions compare numerically (5.10 > 5.5)'
+Assert-Eq (Get-DcuCoreServicesNeed -Entries @((& $dcuE 'Dell Command | Configure' '5.9.0'), (& $dcuE 'Dell Command | Update' '5.6.0' 'Contoso'))) '' 'only Dell Command | Update by Dell counts'
+Assert-Eq (Get-DcuCoreServicesNeed -Entries @((& $dcuE 'Dell Command | Update' ''))) '' 'blank DCU version is not assumed 5.5+'
+
+# Hidden products: SystemComponent ARP entries are read; a product with no ARP display comes from Windows Installer.
+$csArp = [pscustomobject]@{ DisplayName = 'Dell Core Services'; Publisher = 'Dell Inc.'; DisplayVersion = '2.1.0'; KeyName = $csCode5; View = 'Registry64'; UninstallString = 'MsiExec.exe /X' + $csCode5; QuietUninstallString = ''; InstallLocation = ''; SystemComponent = $true }
+$csdInst = [pscustomobject]@{ DisplayName = $csdName; Publisher = 'Dell Inc.'; DisplayVersion = '1.0.0'; KeyName = $csdCode; View = 'Installer'; UninstallString = ''; QuietUninstallString = ''; InstallLocation = ''; SystemComponent = $true }
+$csDup = [pscustomobject]@{ DisplayName = 'Dell Core Services'; Publisher = 'Dell Inc.'; DisplayVersion = '2.1.0'; KeyName = $csCode5; View = 'Installer'; UninstallString = ''; QuietUninstallString = ''; InstallLocation = ''; SystemComponent = $true }
+$other = [pscustomobject]@{ DisplayName = 'Contoso Agent'; Publisher = 'Contoso'; DisplayVersion = '1'; KeyName = '{D3C5C0DE-0000-4000-8000-000000000009}'; View = 'Installer'; UninstallString = ''; QuietUninstallString = ''; InstallLocation = ''; SystemComponent = $true }
+$merged = @(Merge-InstallerProducts -Arp @($csArp) -Products @($csdInst, $csDup, $other))
+Assert-Eq (($merged | ForEach-Object { $_.DisplayName + '@' + $_.View }) -join ', ') ('Dell Core Services@Registry64, ' + $csdName + '@Installer') 'Windows Installer product with no ARP entry added once; duplicates and non-Dell skipped'
+$c = Get-UninstallCommand -Entry $csdInst -MsiExe $msiexec -MsiLog ''
+Assert-Eq ($c.Kind + '|' + $c.Arguments) ('MSI|/x ' + $csdCode + ' /qn /norestart REBOOT=ReallySuppress') 'product with no ARP display uninstalls by product code'
+
+$cs5Dir = $dell + '\DTP\AnalyticsSubAgent'
+$cs5Comps = @(
+    [pscustomobject]@{ Product = $csCode5; Path = $cs5Dir + '\Dell.TechHub.Analytics.SubAgent.dll' },
+    [pscustomobject]@{ Product = $csCode5; Path = $dell + '\TechHub\Dell.TechHub.exe' },
+    [pscustomobject]@{ Product = $csCode5; Path = $dell + '\MyDell\Manager\Dell.UCA.Manager.dll' },
+    [pscustomobject]@{ Product = $csCode5; Path = $dell + '\DTP\Dell.TechHub.Root.dll' },
+    [pscustomobject]@{ Product = $csdCode; Path = $dell + '\Dell Connected Service Delivery\SubAgent\Dell.CSD.SubAgent.dll' }
+)
+Assert-Eq ((Get-ProductFolders -Code $csCode5 -Components $cs5Comps -Roots $roots) -join ',') ($cs5Dir + ',' + $dell + '\TechHub,' + $dell + '\MyDell\Manager') 'product folders for stopping services, never Dell\DTP itself'
+$dcu54 = [pscustomobject]@{ DisplayName = 'Dell Command | Update'; Publisher = 'Dell Inc.'; DisplayVersion = '5.4.0'; KeyName = $dcuCode; View = 'Registry64'; UninstallString = 'MsiExec.exe /X' + $dcuCode; InstallLocation = $dell + '\CommandUpdate\' }
+$dcu55 = [pscustomobject]@{ DisplayName = 'Dell Command | Update'; Publisher = 'Dell Inc.'; DisplayVersion = '5.5.0'; KeyName = $dcuCode; View = 'Registry64'; UninstallString = 'MsiExec.exe /X' + $dcuCode; InstallLocation = $dell + '\CommandUpdate\' }
+$planOf = { param($extra) @(Get-DellPlan -Entries (@($csArp, $csdInst) + @($extra)) -Folders $folders -Components $cs5Comps -Roots $roots -IncludeOSRecovery $false) }
+$actions = { param($p) (@($p | ForEach-Object { $_.Entry.DisplayName + '=' + $_.Action }) -join '; ') }
+Assert-Eq (& $actions (& $planOf @())) ('Dell Core Services=Remove; ' + $csdName + '=Remove') 'no DCU: both hidden products uninstalled'
+Assert-Eq (& $actions (& $planOf @($dcu54))) ('Dell Core Services=Remove; ' + $csdName + '=Remove; Dell Command | Update=Protected') 'DCU 5.4: both uninstalled, DCU protected'
+$p55 = & $planOf @($dcu55)
+Assert-Eq (& $actions $p55) ('Dell Core Services=Exception; ' + $csdName + '=Remove; Dell Command | Update=Protected') 'DCU 5.5: Core Services kept, SubAgent uninstalled'
+Assert-Eq $p55[0].Note 'required by Dell Command | Update 5.5.0' 'exception names the DCU version'
+$pOpt = & $planOf @([pscustomobject]@{ DisplayName = 'Dell Optimizer'; Publisher = 'Dell Inc.'; DisplayVersion = '6.0'; KeyName = 'Opt'; UninstallString = ''; InstallLocation = '' })
+Assert-Eq (($pOpt | Where-Object { $_.Entry.DisplayName -eq 'Dell Core Services' }).Action + '|' + ($pOpt | Where-Object { $_.Entry.DisplayName -eq 'Dell Core Services' }).Note) 'Hold|used by Dell Optimizer' 'Optimizer hold kept and named'
+
+# Uninstall order: SupportAssist (bundle, then MSI), then the SubAgent, then Core Services last.
+$saBundle = [pscustomobject]@{ Entry = $rem; Action = 'Remove' }
+$saBundle.Entry | Add-Member -NotePropertyName DisplayName -NotePropertyValue 'Dell SupportAssist Remediation' -Force
+$saMsi = [pscustomobject]@{ Entry = [pscustomobject]@{ DisplayName = 'Dell SupportAssist'; KeyName = $sa4.KeyName; UninstallString = $sa4.UninstallString; QuietUninstallString = ''; SystemComponent = $false }; Action = 'Remove' }
+$csRow = [pscustomobject]@{ Entry = $csArp; Action = 'Remove' }
+$csdRow = [pscustomobject]@{ Entry = $csdInst; Action = 'Remove' }
+Assert-Eq ((Get-UninstallOrder -Rows @($csRow, $csdRow, $saMsi, $saBundle) -MsiExe $msiexec | ForEach-Object { $_.Entry.DisplayName }) -join ' > ') ('Dell SupportAssist Remediation > Dell SupportAssist > ' + $csdName + ' > Dell Core Services') 'uninstall order'
+
+# Exception fate, leftovers and exit codes.
+$excRow = $p55[0]
+$r = Get-Net8ConfigFate -Owners @($excRow) -InDeletedFolder $false -AfterRun $true
+Assert-Eq ($r.Remains.ToString() + '|' + $r.Exception + '|' + $r.Reason) 'True|True|Dell Core Services kept: required by Dell Command | Update 5.5.0' 'Core Services file is a known exception'
+$r = Get-Net8ConfigFate -Owners @($excRow, [pscustomobject]@{ Entry = $dcu55; Action = 'Protected' }) -InDeletedFolder $false -AfterRun $true
+Assert-Eq ($r.Exception.ToString() + '|' + $r.Reason) 'False|owned by Dell Command | Update (Protected), not removed' 'a file DCU itself owns is not the exception'
+$r = Get-Net8ConfigFate -Owners @() -InDeletedFolder $false -AfterRun $true
+Assert-Eq $r.Exception 'False' 'unowned leftover is not the exception'
+$n = @(Get-FolderOwners -Folder $cs5Dir -Root $dell -Plan $p55 -Arp @($csArp, $csdInst, $dcu55) -Components $cs5Comps -Roots $roots)
+$d = Get-LeftoverDecision -Folder $cs5Dir -Roots $roots -TargetFolders $folders -OwnersNow $n -OwnersBefore $n
+Assert-Eq ($d.Delete.ToString() + '|' + $d.Reason) 'False|owned by Dell Core Services (kept: required by Dell Command | Update 5.5.0)' 'step 4b keeps Core Services folders for DCU 5.5+'
+$excReason = 'Dell Core Services kept: required by Dell Command | Update 5.5.0'
+$rowsExc = @(
+    [pscustomobject]@{ Path = $cs5Dir + '\a.runtimeconfig.json'; Remains = $true; Exception = $true; Reason = $excReason },
+    [pscustomobject]@{ Path = $dell + '\TechHub\Dell.TechHub.runtimeconfig.json'; Remains = $true; Exception = $true; Reason = $excReason },
+    [pscustomobject]@{ Path = $dell + '\X\gone.runtimeconfig.json'; Remains = $false; Exception = $false; Reason = 'removed with X' }
+)
+$o = Get-Net8Outcome -Rows $rowsExc
+Assert-Eq ($o.Remains.Count.ToString() + '|' + $o.Exceptions.Count + '|' + $o.Exceptions[0].Files.Count + '|' + $o.Exceptions[0].Reason) ('0|1|2|' + $excReason) 'exception files grouped, not REMAINS'
+$final = Get-FinalExitCode -Failed $false -NeedsHuman ($o.Remains.Count -gt 0) -Reboot $false
+Assert-Eq $final '0' 'exception only: exit 0'
+Assert-Eq (Get-ResultLine -Final $final -ExceptionText 'Dell Core Services kept for Dell Command | Update 5.5.0') 'RESULT: done with known exception (Dell Core Services kept for Dell Command | Update 5.5.0); .NET 8 stays on this machine until Dell Command | Update drops it.' 'exception RESULT line'
+$o = Get-Net8Outcome -Rows ($rowsExc + [pscustomobject]@{ Path = $dell + '\Odd\x.runtimeconfig.json'; Remains = $true; Exception = $false; Reason = 'no installed product owns it; delete it by hand' })
+$final = Get-FinalExitCode -Failed $false -NeedsHuman ($o.Remains.Count -gt 0) -Reboot $false
+Assert-Eq ($o.Remains.Count.ToString() + '|' + $final) '1|2' 'exception plus an unexpected leftover: exit 2'
+Assert-Eq (Get-ResultLine -Final 2 -ExceptionText 'x') 'RESULT: something remains that needs a human (see HELD / REMAINS).' 'exit 2 RESULT unchanged'
+Assert-Eq (Get-ResultLine -Final 0 -ExceptionText '') 'RESULT: Dell SupportAssist is gone and no Dell file needs .NET 8 (verified).' 'exit 0 RESULT without exception'
+
+# Windows proof run (b774aa6): the SubAgent MSI removed its runtimeconfig but left
+# an unowned exe, so step 4b only scanning current .NET 8 files skipped the folder
+# the dry run had promised to delete.
+$csdDir = $dell + '\Dell Connected Service Delivery\SubAgent'
+$cands = @(Get-LeftoverCandidates -BeforePaths @(($csdDir + '\Dell.CSD.SubAgent.runtimeconfig.json'), ($dell + '\TechHub\Dell.TechHub.runtimeconfig.json')) -NowConfigs @([pscustomobject]@{ Path = $dell + '\techhub\Dell.TechHub.runtimeconfig.json' }, [pscustomobject]@{ Path = 'C:\Program Files (x86)\Dell\X\x.runtimeconfig.json' }) -Roots $roots)
+Assert-Eq (($cands | ForEach-Object { $_.Folder + '@' + $_.Root }) -join ', ') ($dell + '\techhub@' + $dell + ', C:\Program Files (x86)\Dell\X@C:\Program Files (x86)\Dell, ' + $csdDir + '@' + $dell) 'step 4b also looks at folders that held a .NET 8 file before the uninstalls, once each'
+Assert-Eq (@(Get-LeftoverCandidates -BeforePaths @('C:\Other\App\a.runtimeconfig.json') -NowConfigs @() -Roots $roots).Count) '0' 'folders outside Program Files\Dell are never candidates'
 
 # --- Parse / AST checks --------------------------------------------------------
 $tokens = $null; $parseErrors = $null
