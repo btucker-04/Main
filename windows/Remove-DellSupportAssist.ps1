@@ -564,6 +564,26 @@ function Get-LeftoverDecision {
     return [pscustomobject]@{ Folder = $Folder; Delete = $true; Kind = 'Unowned'; Reason = 'no installed product owns it' }
 }
 
+function Get-LeftoverCandidates {
+    # Folders step 4b looks at ({Folder, Root}): those holding a .NET 8
+    # runtimeconfig now, plus those that held one before the uninstalls (an
+    # MSI removes its own runtimeconfig but leaves files it did not install).
+    # Root is the Program Files\Dell the folder sits under.
+    param([string[]]$BeforePaths, $NowConfigs, [string[]]$Roots)
+    $out = @()
+    $seen = @{}
+    $items = @(@($NowConfigs | Where-Object { $_ } | ForEach-Object { $_.Path }) + @($BeforePaths | Where-Object { $_ }))
+    foreach ($p in $items) {
+        $dir = Get-ParentFolder $p
+        if (-not $dir -or $seen.ContainsKey($dir.ToLowerInvariant())) { continue }
+        $root = @($Roots | Where-Object { $_ } | ForEach-Object { (ConvertTo-WinPath $_) + '\Dell' } | Where-Object { $dir.StartsWith($_ + '\', [StringComparison]::OrdinalIgnoreCase) })
+        if ($root.Count -eq 0) { continue }
+        $seen[$dir.ToLowerInvariant()] = $true
+        $out += [pscustomobject]@{ Folder = $dir; Root = $root[0] }
+    }
+    return $out
+}
+
 function Select-LeftoverDeletions {
     # Deletable decisions, dropping any folder inside another one being deleted.
     param($Decisions)
@@ -1199,10 +1219,12 @@ try {
     # The folder holding each remaining runtimeconfig is deleted when no
     # installed product owns it: the uninstalled owner left it (CSLT-139:
     # DTP\AnalyticsSubAgent, TechHub...) or nothing owned it to begin with.
-    $leftCfgs = @(Get-Net8Configs)
+    $leftCands = @(Get-LeftoverCandidates -BeforePaths @($planRows | ForEach-Object { $_.Path }) -NowConfigs @(Get-Net8Configs) -Roots $ProgramFilesRoots)
     $leftDecisions = @()
-    foreach ($dir in @($leftCfgs | ForEach-Object { Get-ParentFolder $_.Path } | Select-Object -Unique)) {
-        $root = @($leftCfgs | Where-Object { (Get-ParentFolder $_.Path) -eq $dir })[0].Root
+    foreach ($cand in $leftCands) {
+        $dir = $cand.Folder
+        $root = $cand.Root
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
         $before = @(Get-FolderOwners -Folder $dir -Root $root -Plan $plan -Arp $arp -Components $comps -Roots $ProgramFilesRoots)
         if ($DryRun) {
             $now = @($before | Where-Object { $_.Action -ne 'Remove' })

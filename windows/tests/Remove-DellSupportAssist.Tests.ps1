@@ -364,6 +364,14 @@ Assert-Eq ($o.Remains.Count.ToString() + '|' + $final) '1|2' 'exception plus an 
 Assert-Eq (Get-ResultLine -Final 2 -ExceptionText 'x') 'RESULT: something remains that needs a human (see HELD / REMAINS).' 'exit 2 RESULT unchanged'
 Assert-Eq (Get-ResultLine -Final 0 -ExceptionText '') 'RESULT: Dell SupportAssist is gone and no Dell file needs .NET 8 (verified).' 'exit 0 RESULT without exception'
 
+# Windows proof run (b774aa6): the SubAgent MSI removed its runtimeconfig but left
+# an unowned exe, so step 4b only scanning current .NET 8 files skipped the folder
+# the dry run had promised to delete.
+$csdDir = $dell + '\Dell Connected Service Delivery\SubAgent'
+$cands = @(Get-LeftoverCandidates -BeforePaths @(($csdDir + '\Dell.CSD.SubAgent.runtimeconfig.json'), ($dell + '\TechHub\Dell.TechHub.runtimeconfig.json')) -NowConfigs @([pscustomobject]@{ Path = $dell + '\techhub\Dell.TechHub.runtimeconfig.json' }, [pscustomobject]@{ Path = 'C:\Program Files (x86)\Dell\X\x.runtimeconfig.json' }) -Roots $roots)
+Assert-Eq (($cands | ForEach-Object { $_.Folder + '@' + $_.Root }) -join ', ') ($dell + '\techhub@' + $dell + ', C:\Program Files (x86)\Dell\X@C:\Program Files (x86)\Dell, ' + $csdDir + '@' + $dell) 'step 4b also looks at folders that held a .NET 8 file before the uninstalls, once each'
+Assert-Eq (@(Get-LeftoverCandidates -BeforePaths @('C:\Other\App\a.runtimeconfig.json') -NowConfigs @() -Roots $roots).Count) '0' 'folders outside Program Files\Dell are never candidates'
+
 # --- Parse / AST checks --------------------------------------------------------
 $tokens = $null; $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
