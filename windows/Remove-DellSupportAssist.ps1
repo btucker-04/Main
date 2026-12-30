@@ -1044,7 +1044,7 @@ try {
     $coreRows = @($plan | Where-Object { Test-SharedPlatformName $_.Entry.DisplayName })
     if ($coreRows.Count -gt 0) {
         $coreAction = $coreRows[0].Action
-        if ($coreAction -eq 'Exception') { Write-Log ('  Dell Core Services: KEPT, required by Dell Command | Update ' + $dcuNeed + ' (5.5 and later bundle it); its .NET 8 files are a known exception.') }
+        if ($coreAction -eq 'Exception') { Write-Log ('  Dell Core Services: KEPT, required by Dell Command | Update ' + $dcuNeed + ' (5.5 and later bundle it); any .NET 8 file it has is a known exception.') }
         elseif ($coreAction -eq 'Hold') { Write-Log ('  Dell Core Services: HELD, ' + $coreRows[0].Note + ' (they need it); its .NET 8 files remain and need a human.') -Level WARN }
         elseif ($coreAction -eq 'Remove') { Write-Log '  Dell Core Services: will be uninstalled (no Dell Command | Update 5.5+, Optimizer, Pair, Peripheral Manager or Power Manager installed).' }
     }
@@ -1274,7 +1274,7 @@ try {
             $results += 'KNOWN EXCEPTION  ' + $g.Reason + ' -- ' + $g.Files.Count + ' .NET 8 runtimeconfig file(s); expected, nothing to do short of updating or removing Dell Command | Update:'
             foreach ($p in $g.Files) { $results += '                 ' + $p }
         }
-        Write-Log ('  Known exception: ' + $ExceptionText + '; ' + @($outcome.Exceptions | ForEach-Object { $_.Files }).Count + ' .NET 8 file(s) stay, listed under KNOWN EXCEPTION.')
+        Write-Log ('  Known exception: ' + $ExceptionText + '; ' + @($outcome.Exceptions | ForEach-Object { $_.Files }).Count + ' .NET 8 file(s) stay, listed under KNOWN EXCEPTION. Dell Command | Update 5.7.2 bundles Dell Core Services 1.15.18, which targets .NET 10: updating DCU clears them.')
     }
     if ($remain.Count -eq 0) {
         if ($outcome.Exceptions.Count -gt 0) {
