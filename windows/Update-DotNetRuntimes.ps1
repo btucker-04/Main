@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Remediation: Microsoft .NET Core security updates (v3.18)
+    Remediation: Microsoft .NET Core security updates (v3.19)
     Nessus Plugin IDs : 302122, 307353 (+ 314679, 320854, 326863 -- same fix)
 
 .DESCRIPTION
@@ -13,6 +13,15 @@
          cleanup removed it (or anything else went sideways), reinstalls
          and re-verifies. Exits 1 if the machine does not end in a
          strictly better state than it started.
+
+    v3.19 (CSMEPC-03, 2026-12-29): Update-CitrixWorkspace died on an
+    uninstall key named BeyondTrust Remote Support Jump Client
+    [composecure.beyondtrustcloud.com-62729770], read with Get-ItemProperty
+    -Path, which takes [ ] as a wildcard. Every path built from a registry key
+    name or a folder name here is now -LiteralPath: the hard removal of an
+    orphaned uninstall key, the WiX dependency lookups, the stale folder
+    rename/delete, global.json search and installer temp files. Only the
+    hardcoded Uninstall\* patterns still glob.
 
     v3.18 (CSPC-049 / CSPC-050, 2026-12-29): Phase 4 counted
     CWAInstaller.runtimeconfig.json in Citrix's installer cache folders
@@ -538,8 +547,8 @@ $LogDir  = 'C:\Logs\CompoSecure'
 # makes this file impossible to dot-source for unit tests off Windows.
 $LogFile = $LogDir + '\DotNetUpdate_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.log'
 $TempDir = ($env:TEMP) + '\dotnet_update'
-if (-not (Test-Path $LogDir))  { New-Item -ItemType Directory -Path $LogDir  -Force -ErrorAction SilentlyContinue | Out-Null }
-if (-not (Test-Path $TempDir)) { New-Item -ItemType Directory -Path $TempDir -Force -ErrorAction SilentlyContinue | Out-Null }
+if (-not (Test-Path -LiteralPath $LogDir))  { New-Item -ItemType Directory -Path $LogDir  -Force -ErrorAction SilentlyContinue | Out-Null }
+if (-not (Test-Path -LiteralPath $TempDir)) { New-Item -ItemType Directory -Path $TempDir -Force -ErrorAction SilentlyContinue | Out-Null }
 # Set by Save-Installer on the first TLS failure; every later download skips.
 $script:TlsFailure = ''
 # Set by Save-Installer when no attempt could connect; later downloads skip
@@ -553,7 +562,7 @@ function Write-Log {
     param([string]$Msg, [string]$Level = 'INFO')
     $line = '[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] [' + $Level + '] ' + $Msg
     Write-Host $line
-    Add-Content -Path $LogFile -Value $line -ErrorAction SilentlyContinue
+    Add-Content -LiteralPath $LogFile -Value $line -ErrorAction SilentlyContinue
 }
 
 function Get-MajorSupportStatus {
@@ -864,7 +873,7 @@ function Get-InstalledMap {
     param($Roots)
     $map = @{}
     foreach ($root in $Roots) {
-        if (-not (Test-Path $root.Exe)) { continue }
+        if (-not (Test-Path -LiteralPath $root.Exe)) { continue }
         $lines = Invoke-DotNetListRuntimes -Exe $root.Exe
         $matched = 0
         foreach ($line in $lines) {
@@ -1042,7 +1051,7 @@ function Save-Installer {
             $ex = $_.Exception
             while ($ex) { $msgs += $ex.Message; $ex = $ex.InnerException }
             $msg = $msgs -join ' | '
-            Remove-Item $Dest -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue
             $kind = Get-DownloadFailureKind -Message $msg
             if ($kind) {
                 Write-Log ('    Download failed: ' + $msg) -Level ERROR
@@ -1154,7 +1163,7 @@ function Install-Runtime {
     if ($got.Source -eq 'staged' -and $got.Stem -ne $stem) {
         Write-Log ('    That is the Windows Desktop bundle; it installs ' + $Flavor + ' ' + $got.Version + ' too.') -Level WARN
     }
-    $item = Get-Item $dest
+    $item = Get-Item -LiteralPath $dest
     $szMB = [math]::Round($item.Length / 1MB, 1)
     # Sanity: must be a Windows executable (MZ header) and non-trivial size.
     # v2: size floor is 5 MB -- aspnetcore installers are legitimately ~10 MB.
@@ -1165,14 +1174,14 @@ function Install-Runtime {
     Write-Log ('    ' + $(if ($got.Source -eq 'staged') { 'Staged copy' } else { 'Downloaded' }) + ' ' + $szMB + ' MB, MZ header: ' + $isMZ)
     if (-not $isMZ -or $item.Length -lt 5MB) {
         Write-Log '    Not a valid installer (block page?). Skipping.' -Level ERROR
-        Remove-Item $dest -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
         return $false
     }
     # v2.6: /log so a 1603 leaves something to read.
     $bundleLog = Join-Path $LogDir ('dotnet_bundle_' + $Flavor + '_' + $Major + '_' + $Arch + $(if ($Mode -eq 'repair') { '_repair' } else { '' }) + '.log')
     $p = Start-Process $dest -ArgumentList ('/' + $Mode + ' /quiet /norestart /log "' + $bundleLog + '"') -Wait -PassThru
     Write-Log ('    Installer exit: ' + $p.ExitCode)
-    Remove-Item $dest -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
     if ($p.ExitCode -eq 3010) { $script:Reboot = $true; return $true }
     if ($p.ExitCode -ne 0) {
         Write-Log '    Install failed.' -Level ERROR
@@ -1214,7 +1223,7 @@ function Install-Sdk {
         -InstalledMax $InstalledMax -Label ('SDK ' + $Major + '.x ' + $Arch)
     if (-not $got.Source) { return $false }
     if ($got.Source -eq 'current') { return $true }
-    $item = Get-Item $dest
+    $item = Get-Item -LiteralPath $dest
     $szMB = [math]::Round($item.Length / 1MB, 1)
     $fs = [System.IO.File]::OpenRead($dest)
     $b1 = $fs.ReadByte(); $b2 = $fs.ReadByte()
@@ -1225,13 +1234,13 @@ function Install-Sdk {
     # same MZ-header + size-floor sanity check as Install-Runtime (v2).
     if (-not $isMZ -or $item.Length -lt 50MB) {
         Write-Log '    Not a valid installer (block page?). Skipping.' -Level ERROR
-        Remove-Item $dest -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
         return $false
     }
     $bundleLog = Join-Path $LogDir ('dotnet_sdk_bundle_' + $Major + '_' + $Arch + '.log')
     $p = Start-Process $dest -ArgumentList ('/install /quiet /norestart /log "' + $bundleLog + '"') -Wait -PassThru
     Write-Log ('    Installer exit: ' + $p.ExitCode)
-    Remove-Item $dest -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
     if ($p.ExitCode -eq 3010) { $script:Reboot = $true; return $true }
     if ($p.ExitCode -ne 0) {
         Write-Log '    SDK install failed.' -Level ERROR
@@ -1324,18 +1333,18 @@ function Get-GlobalJsonSdkPins {
     # Searched shallowly in user profiles and the usual source roots -- a full
     # C: scan would be far too slow to run on every deployment.
     $roots = @('C:\dev','C:\src','C:\Projects','C:\repos')
-    Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ChildItem -LiteralPath 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
         foreach ($sub in @('source','source\repos','repos','Documents','Desktop','Projects','git')) {
             $p = Join-Path $_.FullName $sub
-            if (Test-Path $p) { $roots += $p }
+            if (Test-Path -LiteralPath $p) { $roots += $p }
         }
     }
     $pins = @()
     foreach ($r in ($roots | Sort-Object -Unique)) {
-        Get-ChildItem -Path $r -Filter 'global.json' -Recurse -Depth 4 -File -ErrorAction SilentlyContinue |
+        Get-ChildItem -LiteralPath $r -Filter 'global.json' -Recurse -Depth 4 -File -ErrorAction SilentlyContinue |
           ForEach-Object {
             try {
-                $j = Get-Content $_.FullName -Raw -ErrorAction Stop | ConvertFrom-Json
+                $j = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction Stop | ConvertFrom-Json
                 if ($j.sdk -and $j.sdk.version) {
                     $pins += [pscustomobject]@{
                         File = $_.FullName
@@ -1378,15 +1387,15 @@ function Test-VersionHeldByDependency {
     $depRoot = 'HKLM:\SOFTWARE\Classes\Installer\Dependencies'
     $verEsc  = [regex]::Escape($Version)
     $holders = @()
-    Get-ChildItem $depRoot -ErrorAction SilentlyContinue |
+    Get-ChildItem -LiteralPath $depRoot -ErrorAction SilentlyContinue |
       Where-Object { $_.PSChildName -match $verEsc } | ForEach-Object {
         $depPath = Join-Path $_.PSPath 'Dependents'
-        if (-not (Test-Path $depPath)) { return }
-        Get-ChildItem $depPath -ErrorAction SilentlyContinue | ForEach-Object {
+        if (-not (Test-Path -LiteralPath $depPath)) { return }
+        Get-ChildItem -LiteralPath $depPath -ErrorAction SilentlyContinue | ForEach-Object {
             $g = $_.PSChildName
             foreach ($hive in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\',
                                 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\')) {
-                $prop = Get-ItemProperty ($hive + $g) -ErrorAction SilentlyContinue
+                $prop = Get-ItemProperty -LiteralPath ($hive + $g) -ErrorAction SilentlyContinue
                 if ($prop -and $prop.DisplayName) { $holders += $prop.DisplayName; break }
             }
         }
@@ -1405,7 +1414,7 @@ function Install-HostingBundle {
         -InstalledMax $InstalledMax -Label ('Hosting Bundle ' + $Major + '.x')
     if (-not $got.Source) { return $false }
     if ($got.Source -eq 'current') { return $true }
-    $item = Get-Item $dest
+    $item = Get-Item -LiteralPath $dest
     $fs = [System.IO.File]::OpenRead($dest)
     $b1 = $fs.ReadByte(); $b2 = $fs.ReadByte()
     $fs.Close(); $fs.Dispose()
@@ -1413,12 +1422,12 @@ function Install-HostingBundle {
     Write-Log ('    Downloaded ' + [math]::Round($item.Length/1MB,1) + ' MB, MZ header: ' + $isMZ)
     if (-not $isMZ -or $item.Length -lt 5MB) {
         Write-Log '    Not a valid installer (block page?). Skipping.' -Level ERROR
-        Remove-Item $dest -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
         return $false
     }
     $p = Start-Process $dest -ArgumentList '/install /quiet /norestart' -Wait -PassThru
     Write-Log ('    Installer exit: ' + $p.ExitCode)
-    Remove-Item $dest -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
     if ($p.ExitCode -eq 3010) { $script:Reboot = $true; return $true }
     if ($p.ExitCode -ne 0) { Write-Log '    Hosting bundle install failed.' -Level ERROR; return $false }
     return $true
@@ -1457,7 +1466,7 @@ function Invoke-Msi {
     $msiexec = 'msiexec.exe'
     if ($env:SystemRoot) {
         $full = Join-Path $env:SystemRoot 'System32\msiexec.exe'
-        if (Test-Path $full) { $msiexec = $full }
+        if (Test-Path -LiteralPath $full) { $msiexec = $full }
     }
     $attempt = 0
     while ($true) {
@@ -1510,7 +1519,7 @@ function Invoke-ArpHardRemoval {
     Write-Log '    payload for this version: stripping the ARP entry' -Level WARN
     Write-Log '    directly (registry-only; there is nothing left for it to reference).' -Level WARN
     try {
-        Remove-Item -Path $Entry.PSPath -Recurse -Force -ErrorAction Stop
+        Remove-Item -LiteralPath $Entry.PSPath -Recurse -Force -ErrorAction Stop
         Start-Sleep -Seconds 1
         $stillThere = Get-ItemProperty -Path $arpPaths -ErrorAction SilentlyContinue |
                       Where-Object { $_.PSChildName -eq $Entry.PSChildName }
@@ -1636,7 +1645,7 @@ function Find-RuntimeConfigPins {
     param([int]$Major)
     $pfRoots = @('C:\Program Files', 'C:\Program Files (x86)')
     $roots = @($pfRoots) + @('C:\ProgramData', 'C:\inetpub')
-    foreach ($u in @(Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue)) {
+    foreach ($u in @(Get-ChildItem -LiteralPath 'C:\Users' -Directory -ErrorAction SilentlyContinue)) {
         foreach ($sub in @('AppData\Local', 'AppData\Roaming', '.dotnet\tools')) {
             $p = $u.FullName + '\' + $sub
             if (Test-Path -LiteralPath $p) { $roots += $p }
@@ -2441,15 +2450,15 @@ if (-not $DryRun) {
                         $foldersToClear += Join-Path $rootPath ('host\fxr\' + $s)
                     }
                     foreach ($f in $foldersToClear) {
-                        if (-not (Test-Path $f)) { continue }
+                        if (-not (Test-Path -LiteralPath $f)) { continue }
                         $inUseTest = $f + '.deleting'
                         try {
-                            Rename-Item -Path $f -NewName (Split-Path -Leaf $inUseTest) -ErrorAction Stop
-                            Remove-Item -Path $inUseTest -Recurse -Force -ErrorAction Stop
+                            Rename-Item -LiteralPath $f -NewName (Split-Path -Leaf $inUseTest) -ErrorAction Stop
+                            Remove-Item -LiteralPath $inUseTest -Recurse -Force -ErrorAction Stop
                             Write-Log ('          Deleted orphaned folder: ' + $f)
                         } catch {
-                            if (Test-Path $inUseTest) {
-                                Rename-Item -Path $inUseTest -NewName (Split-Path -Leaf $f) -ErrorAction SilentlyContinue
+                            if (Test-Path -LiteralPath $inUseTest) {
+                                Rename-Item -LiteralPath $inUseTest -NewName (Split-Path -Leaf $f) -ErrorAction SilentlyContinue
                             }
                             Write-Log ('          IN USE, skipped: ' + $f) -Level WARN
                             Write-Log '          Close the app using it (it will roll forward on relaunch) and re-run.' -Level WARN
@@ -2462,7 +2471,7 @@ if (-not $DryRun) {
                             # dotnet.exe for every major (CSPRLT-94).
                             if ($f -match '(?i)\\host\\fxr\\') {
                                 $dll = $f + '\hostfxr.dll'
-                                if ((Test-Path $f) -and -not (Test-Path $dll)) {
+                                if ((Test-Path -LiteralPath $f) -and -not (Test-Path -LiteralPath $dll)) {
                                     Write-Log ('          BROKEN HOST: ' + $f + ' was restored but') -Level ERROR
                                     Write-Log '          hostfxr.dll is gone from it. dotnet.exe loads hostfxr from the' -Level ERROR
                                     Write-Log '          HIGHEST host\fxr folder, so this breaks EVERY installed major.' -Level ERROR
@@ -2492,15 +2501,15 @@ if (-not $DryRun) {
         $depRoot = 'HKLM:\SOFTWARE\Classes\Installer\Dependencies'
         foreach ($ver in $staleFound) {
             $verEsc = [regex]::Escape($ver)
-            Get-ChildItem $depRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match $verEsc } | ForEach-Object {
+            Get-ChildItem -LiteralPath $depRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match $verEsc } | ForEach-Object {
                 Write-Log ('  Provider: ' + $_.PSChildName)
                 $depPath = Join-Path $_.PSPath 'Dependents'
-                if (Test-Path $depPath) {
-                    Get-ChildItem $depPath | ForEach-Object {
+                if (Test-Path -LiteralPath $depPath) {
+                    Get-ChildItem -LiteralPath $depPath | ForEach-Object {
                         $g = $_.PSChildName
                         $dn = ''
                         foreach ($hive in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\')) {
-                            $prop = Get-ItemProperty ($hive + $g) -ErrorAction SilentlyContinue
+                            $prop = Get-ItemProperty -LiteralPath ($hive + $g) -ErrorAction SilentlyContinue
                             if ($prop -and $prop.DisplayName) { $dn = $prop.DisplayName; break }
                         }
                         Write-Log ('    Dependent: ' + $g + '  ' + $dn)
@@ -2617,7 +2626,7 @@ foreach ($m in @($RetirePatchFailed | Sort-Object -Unique)) {
 Write-Log ''
 Write-Log '=== Final runtime inventory ==='
 foreach ($root in $roots) {
-    if (Test-Path $root.Exe) {
+    if (Test-Path -LiteralPath $root.Exe) {
         Write-Log ('  [' + $root.Arch + ']')
         foreach ($line in (Invoke-DotNetListRuntimes -Exe $root.Exe)) { Write-Log ('    ' + $line) }
     }

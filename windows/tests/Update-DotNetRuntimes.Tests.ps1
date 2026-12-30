@@ -644,6 +644,25 @@ try {
     Remove-Item -LiteralPath $fx -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# --- CSMEPC-03: program names and key names are not wildcards ------------------
+# Update-CitrixWorkspace died on an uninstall key named
+#   BeyondTrust Remote Support Jump Client [composecure.beyondtrustcloud.com-62729770]
+# with: Cannot retrieve the dynamic parameters for the cmdlet. The specified wildcard character pattern is not valid
+# Only $arpPaths / $paths ('...\Uninstall\*', a pattern we wrote) may glob.
+. (Join-Path $here 'LiteralPathAudit.ps1')
+$dnAst = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$null)
+Assert-Eq ((Get-WildcardPathCalls -Ast $dnAst -AllowedVariables @('arpPaths', 'paths')) -join ' | ') '' 'CSMEPC-03: every provider cmdlet on a derived path uses -LiteralPath'
+$globVars = @($dnAst.FindAll({ param($n)
+            $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -in @('$arpPaths', '$paths')
+        }, $true))
+$globValues = @($globVars | ForEach-Object { $_.Right.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) } | ForEach-Object { $_.Value } | Sort-Object -Unique)
+Assert-Eq ($globValues -join ',') 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*,HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' 'CSMEPC-03: $arpPaths / $paths hold only the hardcoded Uninstall\* patterns'
+$likeData = @($dnAst.FindAll({ param($n)
+            $n -is [System.Management.Automation.Language.BinaryExpressionAst] -and ('' + $n.Operator) -match '(?i)like' -and
+            $n.Right -isnot [System.Management.Automation.Language.StringConstantExpressionAst]
+        }, $true) | ForEach-Object { $_.Extent.Text })
+Assert-Eq ($likeData -join ' | ') '' '-like / -notlike patterns are only strings we wrote'
+
 if ($failed -gt 0) {
     Write-Host "`n$failed test(s) failed"
     exit 1

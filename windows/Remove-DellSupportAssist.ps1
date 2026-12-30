@@ -2,7 +2,7 @@
 .SYNOPSIS
     Removes Dell SupportAssist (and the product that owns its DTP
     diagnostics folder) so its .NET 8 app files stop blocking .NET 8
-    removal. Keeps Dell SupportAssist OS Recovery Plugin for Dell Update. (v3)
+    removal. Keeps Dell SupportAssist OS Recovery Plugin for Dell Update. (v4)
 
 .DESCRIPTION
     CSPC-041 / CSPC-042 (Citrix Workspace already 2610): the .NET 8
@@ -88,6 +88,7 @@
               uninstall command, or the run budget ran out
           1 = an uninstall or delete failed, or the script could not run
     Versions:
+      v4 = CSMEPC-03 audit: every path built from data is read with -LiteralPath (checked by windows/tests/LiteralPathAudit.ps1); uninstall entries were already read with the .NET registry API, which takes key names literally (Update-CitrixWorkspace died on a key named BeyondTrust Remote Support Jump Client [composecure.beyondtrustcloud.com-62729770]).
       v3 = CSLT-139: the PC Analytics MSI exited 0 but left DTP\AnalyticsSubAgent, DataManagerSubAgent, InstrumentationSubAgent and TechHub, and two folders were already unowned (Dell Connected Service Delivery\SubAgent, MyDell\Manager), so step 5 found 8 .NET 8 runtimeconfigs and exited 2. Step 4b now deletes Dell folders holding a .NET 8 runtimeconfig that no installed product owns, re-read after the uninstalls.
       v2 = CSPC-043: Windows Installer component read uses a plain array (a generic List died with Argument types do not match in PowerShell 5.1) and falls back to InstallLocation on any read error.
       v1 = first release (CSPC-041, CSPC-042).
@@ -821,7 +822,7 @@ $results = @()
 
 try {
     Write-Log '=============================================='
-    Write-Log ' Remove Dell SupportAssist (v3)'
+    Write-Log ' Remove Dell SupportAssist (v4)'
     Write-Log (' Host    : ' + $env:COMPUTERNAME)
     Write-Log (' Options : IncludeOSRecoveryPlugin=' + $IncludeOSRecoveryPlugin + ' DryRun=' + $DryRun + $(if ($Fixture) { '  (fixture ' + $env:DELL_SA_FIXTURE + ')' } else { '' }))
     Write-Log '=============================================='
