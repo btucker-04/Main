@@ -6,7 +6,8 @@
 # fake curl / hdiutil / codesign / ditto / defaults / pgrep / mdfind:
 #   csmb-059 shape (4.6.x < 4.6.9) replaced and verified -> 0; current -> 0
 #   with no download; running -> defer 2 (FORCE_CLOSE=1 stops it); size,
-#   SHA-256, DMG version and team ID mismatches -> 1 with nothing changed;
+#   DMG version and team ID mismatches -> 1 with nothing changed; SHA-256
+#   mismatch installs only when signed by team 7Z6EMTD2C6 and notarized;
 #   per-user copy updated with its owner kept; Spotlight copy elsewhere
 #   reported -> 2; dry run -> 2; feed down -> 1.
 set -u
@@ -77,6 +78,11 @@ Runtime Version=15.0.0
 Sealed Resources version=2 rules=13 files=2410
 Internal requirements count=1 size=220'
 
+# `spctl --assess --type execute -vv` for a notarized Wireshark.app.
+NOT_GOOD='/Volumes/Wireshark 5.0.1/Wireshark.app: accepted
+source=Notarized Developer ID
+origin=Developer ID Application: Wireshark Foundation (7Z6EMTD2C6)'
+
 # ---------------------------------------------------------------- unit ----
 (
   export WIRESHARK_UPDATE_SELFTEST=1
@@ -118,6 +124,11 @@ Internal requirements count=1 size=220'
   u 'team ID only on the Authority line refused' "$(echo "$SIG_GOOD" | sed 's/^TeamIdentifier=.*/TeamIdentifier=ABCDE12345/' | y signature_is_wireshark)" 'n'
   u 'ad-hoc signature refused' "$(printf 'Identifier=org.wireshark.Wireshark\nSignature=adhoc\nTeamIdentifier=not set\n' | y signature_is_wireshark)" 'n'
   u 'Apple Development cert refused' "$(echo "$SIG_GOOD" | sed 's/Developer ID Application:/Apple Development:/' | y signature_is_wireshark)" 'n'
+
+  u 'notarized Wireshark accepted' "$(echo "$NOT_GOOD" | y notarized_is_wireshark)" 'y'
+  u 'Gatekeeper rejection refused' "$(echo "$NOT_GOOD" | sed 's/: accepted$/: rejected/' | y notarized_is_wireshark)" 'n'
+  u 'Developer ID not notarized refused' "$(echo "$NOT_GOOD" | sed 's/^source=.*/source=Developer ID/' | y notarized_is_wireshark)" 'n'
+  u 'notarized from another team refused' "$(echo "$NOT_GOOD" | sed 's/7Z6EMTD2C6/ABCDE12345/' | y notarized_is_wireshark)" 'n'
   exit $ufail
 ) || fail=1
 
@@ -210,6 +221,15 @@ case "\$1" in
     fi ;;
 esac
 exit 0
+EOF
+  echo accepted > "$S/notarization"
+  cat > "$fix/run/shims/spctl" <<EOF
+#!/bin/bash
+echo "spctl \$*" >> "$S/calls"
+case "\$(cat "$S/notarization")" in
+  accepted) printf '%s\n' "$NOT_GOOD" >&2; exit 0 ;;
+  *) printf '%s\n' "\${@: -1}: rejected" 'source=Unnotarized Developer ID' >&2; exit 3 ;;
+esac
 EOF
   cat > "$fix/run/shims/ditto" <<EOF
 #!/bin/bash
@@ -327,12 +347,39 @@ check 'size mismatch -> 1' "$rc" '1'
 check_grep 'size mismatch named' 'the feed says [0-9]+ \(proxy block page or truncated\)' "$L"
 check_nogrep 'size mismatch: not mounted' '^hdiutil attach' "$S/calls"
 
+# The 5.0.1 feed entry of 2026-12-16 carries a wrong SHA-256 for the genuine
+# DMG: a signed, notarized Wireshark.app from team 7Z6EMTD2C6 is installed.
 make_fixture; ws_app "$A" 4.6.3; echo 'fake wireshark dmX' > "$S/dmg"
 run_script env; rc=$?
-check 'SHA-256 mismatch -> 1' "$rc" '1'
-check_grep 'SHA mismatch named' 'does not match the feed' "$L"
-check_nogrep 'SHA mismatch: not mounted' '^hdiutil attach' "$S/calls"
-check 'SHA mismatch: app untouched' "$(ver_of "$A/Wireshark.app")" '4.6.3'
+check 'SHA mismatch, signed and notarized -> 0' "$rc" '0'
+check 'SHA mismatch, signed and notarized: app reads 4.6.9' "$(ver_of "$A/Wireshark.app")" '4.6.9'
+check_grep 'SHA mismatch logged' 'FEED HASH MISMATCH: SHA-256 [0-9a-f]+ does not match the feed' "$L"
+check_grep 'spctl assessed' '^spctl --assess --type execute -vv .*/mnt/Wireshark.app$' "$S/calls"
+check_grep 'accepting check logged' 'ACCEPTED despite the feed hash mismatch: codesign --verify --deep --strict passed, team ID 7Z6EMTD2C6, Gatekeeper: Notarized Developer ID' "$L"
+check_grep 'mismatch noted in the summary' "  - the feed's SHA-256 for 4.6.9 .* did not match the download" "$L"
+
+make_fixture; ws_app "$A" 4.6.3
+run_script env; rc=$?
+check 'SHA match: no spctl' "$(grep -c '^spctl' "$S/calls")" '0'
+
+make_fixture; ws_app "$A" 4.6.3; echo 'fake wireshark dmX' > "$S/dmg"; echo rejected > "$S/notarization"
+run_script env; rc=$?
+check 'SHA mismatch, not notarized -> 1' "$rc" '1'
+check_grep 'not notarized named' 'Gatekeeper did not accept Wireshark.app as notarized software from team 7Z6EMTD2C6' "$L"
+check_nogrep 'not notarized: no copy' '^ditto' "$S/calls"
+check 'not notarized: app untouched' "$(ver_of "$A/Wireshark.app")" '4.6.3'
+
+make_fixture; ws_app "$A" 4.6.3; echo 'fake wireshark dmX' > "$S/dmg"; echo other > "$S/signature"
+run_script env; rc=$?
+check 'SHA mismatch, other team ID -> 1' "$rc" '1'
+check_grep 'SHA mismatch, other signer logged' 'Developer ID Application: Evil LLC \(ABCDE12345\)' "$L"
+check_nogrep 'SHA mismatch, other team ID: no spctl' '^spctl' "$S/calls"
+check_nogrep 'SHA mismatch, other team ID: no copy' '^ditto' "$S/calls"
+
+make_fixture; ws_app "$A" 4.6.3; echo 'fake wireshark dmX' > "$S/dmg"; echo broken > "$S/signature"
+run_script env; rc=$?
+check 'SHA mismatch, broken signature -> 1' "$rc" '1'
+check_nogrep 'SHA mismatch, broken signature: no copy' '^ditto' "$S/calls"
 
 make_fixture; ws_app "$A" 4.6.3; echo 4.6.8 > "$S/dmg_version"
 run_script env; rc=$?
