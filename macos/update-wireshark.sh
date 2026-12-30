@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-# update-wireshark.sh  (v1)
+# update-wireshark.sh  (v2)
 # Remediates : Wireshark below the latest release of its branch (plugin
 #              349570 "Wireshark 4.6.x < 4.6.9 Multiple Vulnerabilities
 #              (macOS)", csmb-059 2026-10-27), and later Wireshark advisories
@@ -24,9 +24,12 @@
 #      defers with exit 2 unless FORCE_CLOSE=1: quitting can lose an unsaved
 #      capture, and Wireshark asks before quitting, so an AppleScript quit
 #      would just hang.
-#   4. Download the DMG; check size and SHA-256 against the feed, mount it
-#      read-only, and check Wireshark.app's signature (Developer ID, team
-#      7Z6EMTD2C6) and version.
+#   4. Download the DMG; check its size against the feed, mount it read-only,
+#      and check Wireshark.app's signature (Developer ID, team 7Z6EMTD2C6)
+#      and version. The SHA-256 is checked against the feed too; when it does
+#      not match (the 5.0.1 feed entry of 2026-12-16 carries a wrong hash for
+#      the genuine DMG), the app must also pass Gatekeeper's notarization
+#      assessment (spctl) before it is installed.
 #   5. Replace each old copy: copy the new app beside it, swap, keep the old
 #      owner, delete the old app only after the new one is in place.
 #   6. Re-read every copy's version. ChmodBPF and the system-path helper are
@@ -142,6 +145,15 @@ signature_is_wireshark() {
     echo "$sw_out" | grep -qE "^Authority=Developer ID Application: .+ \\($WS_TEAM_ID\\)\$" || return 1
 }
 
+# `spctl --assess --type execute -vv` output on stdin -> 0 when Gatekeeper
+# accepted it as notarized Developer ID software from Wireshark's team ID.
+notarized_is_wireshark() {
+    nw_out=$(cat)
+    echo "$nw_out" | grep -qE ': accepted$' || return 1
+    echo "$nw_out" | grep -q '^source=Notarized Developer ID$' || return 1
+    echo "$nw_out" | grep -qE "^origin=Developer ID Application: .+ \\($WS_TEAM_ID\\)\$" || return 1
+}
+
 feed_arch() {
     if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = "1" ]; then echo arm64; else echo x86-64; fi
 }
@@ -161,6 +173,9 @@ mkdir -p "$LOG_DIR"
 cd /tmp || exit 1
 ISSUES=""
 add_issue() { ISSUES="${ISSUES}${ISSUES:+
+}$1"; }
+NOTES=""
+add_note() { NOTES="${NOTES}${NOTES:+
 }$1"; }
 MOUNTED=""
 cleanup() {
@@ -263,6 +278,10 @@ finish() {
     if [ -n "$ISSUES" ]; then
         log "Problems:"
         printf '%s\n' "$ISSUES" | while IFS= read -r l; do log "  - $l"; done
+    fi
+    if [ -n "$NOTES" ]; then
+        log "Notes:"
+        printf '%s\n' "$NOTES" | while IFS= read -r l; do log "  - $l"; done
     fi
     log "RESULT: $2"
     log "===== END ====="
@@ -420,15 +439,18 @@ if [ -n "$T_LEN" ] && [ "$D_LEN" != "$T_LEN" ]; then
     add_issue "download is $D_LEN bytes, the feed says $T_LEN (proxy block page or truncated)"
     finish 1 "refused to install an unverified download."
 fi
+HASH_OK=0
 if [ -n "$T_SHA" ]; then
     D_SHA=$(shasum -a 256 "$DMG" 2>/dev/null | awk '{print tolower($1)}')
-    if [ "$D_SHA" != "$T_SHA" ]; then
-        add_issue "SHA-256 ${D_SHA:-unreadable} does not match the feed's $T_SHA"
-        finish 1 "refused to install an unverified download."
+    if [ "$D_SHA" = "$T_SHA" ]; then
+        HASH_OK=1
+        log "  SHA-256 matches the feed."
+    else
+        log "  FEED HASH MISMATCH: SHA-256 ${D_SHA:-unreadable} does not match the feed's $T_SHA."
+        log "  Checking the app's code signature, team ID and notarization instead; installing only if all pass."
     fi
-    log "  SHA-256 matches the feed."
 else
-    log "  The feed gives no SHA-256 for $TARGET; relying on the code signature."
+    log "  The feed gives no SHA-256 for $TARGET; checking the code signature and notarization instead."
 fi
 MNT="$WORK_DIR/mnt"
 mkdir -p "$MNT"
@@ -439,10 +461,9 @@ if ! run_limited 120 hdiutil attach -nobrowse -readonly -noautoopen -mountpoint 
 fi
 MOUNTED="$MNT"
 SRC_APP="$MNT/Wireshark.app"
-SRC_VER=$(app_version "$SRC_APP")
-if [ "$SRC_VER" != "$TARGET" ]; then
-    add_issue "the DMG's Wireshark.app is ${SRC_VER:-missing}, not $TARGET"
-    finish 1 "refused to install: the DMG does not hold $TARGET."
+if [ ! -d "$SRC_APP" ]; then
+    add_issue "the DMG holds no Wireshark.app"
+    finish 1 "refused to install: the DMG does not hold Wireshark.app."
 fi
 STEP_LOG="$LOG_DIR/wireshark_update_signature.log"; : > "$STEP_LOG"
 if ! run_limited 300 codesign --verify --deep --strict "$SRC_APP"; then
@@ -457,6 +478,25 @@ if ! signature_is_wireshark < "$SIG_INFO"; then
     finish 1 "refused to install an unverified app."
 fi
 log "  Signature: $(sed -n 's/^Authority=\(Developer ID Application:.*\)$/\1/p' "$SIG_INFO" | head -n 1)"
+if [ "$HASH_OK" != "1" ]; then
+    NOT_INFO="$WORK_DIR/spctl.txt"
+    spctl --assess --type execute -vv "$SRC_APP" > "$NOT_INFO" 2>&1
+    NOT_RC=$?
+    while IFS= read -r l; do log "    spctl: $l"; done < "$NOT_INFO"
+    if [ "$NOT_RC" -ne 0 ] || ! notarized_is_wireshark < "$NOT_INFO"; then
+        add_issue "the feed's SHA-256 did not match and Gatekeeper did not accept Wireshark.app as notarized software from team $WS_TEAM_ID"
+        finish 1 "refused to install an unverified download."
+    fi
+    log "  ACCEPTED despite the feed hash mismatch: codesign --verify --deep --strict passed, team ID $WS_TEAM_ID, Gatekeeper: Notarized Developer ID."
+    if [ -n "$T_SHA" ]; then
+        add_note "the feed's SHA-256 for $TARGET ($T_SHA) did not match the download (${D_SHA:-unreadable}); accepted by code signature (team $WS_TEAM_ID) and notarization"
+    fi
+fi
+SRC_VER=$(app_version "$SRC_APP")
+if [ "$SRC_VER" != "$TARGET" ]; then
+    add_issue "the DMG's Wireshark.app is ${SRC_VER:-missing}, not $TARGET"
+    finish 1 "refused to install: the DMG does not hold $TARGET."
+fi
 
 log ""
 log "[5] Replace"
